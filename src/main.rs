@@ -30,17 +30,6 @@ use std::{
     time::{Duration,Instant},
 };
 
-#[cfg(target_os="macos")]
-fn mac_clipboard_change_count()->isize{
-    // objc::msg_send! expands to sel!, which must be explicitly in scope.
-    use objc::{sel,sel_impl};
-    unsafe{
-        let pasteboard:*mut objc::runtime::Object=
-            objc::msg_send![objc::class!(NSPasteboard),generalPasteboard];
-        objc::msg_send![pasteboard,changeCount]
-    }
-}
-
 // Startup breadcrumbs are free of IP addresses, secrets, and keystrokes.
 #[cfg(target_os="macos")]
 fn launch_mark(stage:&str){
@@ -379,10 +368,6 @@ struct KvmApp {
     #[cfg(target_os="macos")]
     font_rx:Option<Receiver<Option<(&'static str,Vec<u8>)>>>,
     #[cfg(target_os="macos")]
-    clipboard_job_rx:Receiver<engine::ClipboardUiJob>,
-    #[cfg(target_os="macos")]
-    clipboard_change_count:isize,
-    #[cfg(target_os="macos")]
     font_failed:bool,
     #[cfg(target_os="macos")]
     font_ready:bool,
@@ -438,12 +423,6 @@ impl KvmApp {
             launch_mark("network-monitor-stop");
         });
         let auto_start_waiting=settings.role_server && settings.auto_start_receiver;
-        #[cfg(target_os="macos")]
-        let clipboard_job_rx={
-            let (tx,rx)=mpsc::channel();
-            state.set_clipboard_ui_sender(tx);
-            rx
-        };
         #[cfg(target_os="macos")]
         let font_rx={
             let (tx,rx)=mpsc::channel();
@@ -505,10 +484,6 @@ impl KvmApp {
             page:UiPage::Overview,
             #[cfg(target_os="macos")]
             font_rx,
-            #[cfg(target_os="macos")]
-            clipboard_job_rx,
-            #[cfg(target_os="macos")]
-            clipboard_change_count:mac_clipboard_change_count(),
             #[cfg(target_os="macos")]
             font_failed:false,
             #[cfg(target_os="macos")]
@@ -1022,7 +997,7 @@ impl KvmApp {
             if ui.checkbox(&mut self.settings.clipboard,
                 tr(lang,"剪贴板按需同步（文本、图片、文件；单次最多 32 MiB）",
                     "Clipboard on demand (text, images, files; 32 MiB per paste)")).changed(){
-                self.state.clipboard.store(self.settings.clipboard,Ordering::SeqCst);
+                self.state.set_clipboard_enabled(self.settings.clipboard);
                 self.persist_settings();
             }
             if ui.checkbox(&mut self.settings.auto_check_updates,
@@ -1282,33 +1257,6 @@ impl eframe::App for KvmApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames=self.frames.saturating_add(1);
         if self.frames==1{launch_mark("first-ui-frame");}
-        #[cfg(target_os="macos")]
-        {
-            if self.frames==1 {self.state.set_clipboard_context(ctx.clone());}
-            // Run NSPasteboard calls on the AppKit GUI thread, never in the
-            // receiver/network worker. Do not hold Shared mutexes here.
-            for _ in 0..4 {
-                match self.clipboard_job_rx.try_recv(){
-                    Ok(engine::ClipboardUiJob::Snapshot(reply))=>{
-                        let _=reply.send(clipboard::snapshot());
-                    }
-                    Ok(engine::ClipboardUiJob::Install(data,reply))=>{
-                        let result=clipboard::install(&data);
-                        // KVM-originated writes must not be echoed back as new local changes.
-                        self.clipboard_change_count=mac_clipboard_change_count();
-                        let _=reply.send(result);
-                    }
-                    Err(_)=>break,
-                }
-            }
-            // NSPasteboard.changeCount catches writes made by browser JavaScript,
-            // Share menus and other apps that never generate Cmd+C key events.
-            let current=mac_clipboard_change_count();
-            if current!=self.clipboard_change_count {
-                self.clipboard_change_count=current;
-                self.state.notify_local_clipboard_changed();
-            }
-        }
         #[cfg(target_os="macos")]
         if self.frames>=6 {
             if let Some(rx)=self.font_rx.take(){
@@ -1698,9 +1646,6 @@ impl eframe::App for KvmApp {
                 });
         });
         if self.frames==4{launch_mark("full-ui-returned");}
-        #[cfg(target_os="macos")]
-        ctx.request_repaint_after(Duration::from_millis(50));
-        #[cfg(not(target_os="macos"))]
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 }

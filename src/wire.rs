@@ -29,7 +29,7 @@ pub enum Wire {
     ClipboardRequest,
     /// Size-bounded binary clipboard transfer: text, RGBA image or file list.
     ClipboardBegin { bytes: u32 },
-    ClipboardChunk(Vec<u8>),
+    ClipboardChunk(#[serde(serialize_with = "crate::clipboard::binary")] Vec<u8>),
     ClipboardEnd,
     /// The peer's native clipboard changed outside the KVM keyboard hook.
     ClipboardChanged,
@@ -259,6 +259,42 @@ mod network_probe_tests{
 #[cfg(test)]
 mod clipboard_wire_tests {
     use super::*;
+    #[test]
+    fn encrypted_clipboard_request_and_multichunk_response() {
+        use crate::clipboard::{Incoming, CHUNK_SIZE};
+        use std::time::Duration;
+        let timeout = Duration::from_secs(3);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data = vec![255; CHUNK_SIZE * 3 + 7];
+        let expected = data.clone();
+        let responder = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let (tx, rx, _control, _) = connect(socket, "abcd2345", false).unwrap();
+            tx.send(Wire::ClipboardChanged).unwrap();
+            assert!(matches!(rx.recv_timeout(timeout).unwrap(), Wire::ClipboardRequest));
+            tx.send(Wire::ClipboardBegin { bytes: data.len() as u32 }).unwrap();
+            for chunk in data.chunks(CHUNK_SIZE) {
+                tx.send(Wire::ClipboardChunk(chunk.to_vec())).unwrap();
+            }
+            tx.send(Wire::ClipboardEnd).unwrap();
+        });
+        let (tx, rx, _control, _) = connect(TcpStream::connect(addr).unwrap(), "abcd2345", true).unwrap();
+        assert!(matches!(rx.recv_timeout(timeout).unwrap(), Wire::ClipboardChanged));
+        tx.send(Wire::ClipboardRequest).unwrap();
+        let mut incoming = Incoming::default();
+        loop {
+            match rx.recv_timeout(timeout).unwrap() {
+                Wire::ClipboardBegin { bytes } => incoming.begin(Some(1), bytes),
+                Wire::ClipboardChunk(chunk) => incoming.chunk(&chunk),
+                Wire::ClipboardEnd => break,
+                _ => panic!("unexpected clipboard message"),
+            }
+        }
+        assert_eq!(incoming.finish(), Some((1, expected)));
+        responder.join().unwrap();
+    }
+
     #[test]
     fn binary_clipboard_chunks_roundtrip() {
         for message in [Wire::ClipboardRequest, Wire::ClipboardBegin { bytes: 128 },

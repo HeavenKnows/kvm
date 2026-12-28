@@ -153,7 +153,21 @@ pub fn system_control_arrow(key:Key)->Result<(),String>{
     unsafe{CFRelease(source);}
     Ok(())
 }
-pub fn paste()->Result<(),String>{shortcut(Key::KeyV)}
+/// Local replay goes to the session tap, downstream of our HID grab. Use
+/// explicit Command flags on V so we never release a physically held Command.
+pub fn paste()->Result<(),String>{
+    let down=make_system_key_event(std::ptr::null(),Key::KeyV,true,1<<20)?;
+    let up=make_system_key_event(std::ptr::null(),Key::KeyV,false,1<<20);
+    unsafe {
+        if let Ok(up)=up {
+            CGEventPost(1,down);
+            CGEventPost(1,up);
+            CFRelease(up);
+        }
+        CFRelease(down);
+    }
+    up.map(|_|())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

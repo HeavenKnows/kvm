@@ -7,16 +7,58 @@ use std::{borrow::Cow, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const CHUNK_SIZE: usize = 16 * 1024;
 const MAX_FILES: usize = 16;
-const MAX_IMAGE_PIXELS: usize = 8_000_000;
+const MAX_IMAGE_PIXELS: usize = (MAX_BYTES - 64) / 4;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 enum Content {
     Text(String),
-    Image { width: usize, height: usize, rgba: Vec<u8> },
+    Image { width: usize, height: usize, #[serde(serialize_with = "binary")] rgba: Vec<u8> },
     Files(Vec<FileData>),
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
-struct FileData { name: String, bytes: Vec<u8> }
+struct FileData { name: String, #[serde(serialize_with = "binary")] bytes: Vec<u8> }
+
+// MessagePack integer arrays use two bytes for values >= 128. A binary
+// field preserves the size budget and rmp-serde Vec<u8> reads both formats.
+pub fn binary<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
+// Only called from a clipboard worker. AppKit needs the main queue even
+// when the settings window is hidden and egui is not drawing frames.
+pub fn on_platform_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    #[cfg(target_os = "macos")]
+    {
+        let mut result = None;
+        dispatch2::DispatchQueue::main().exec_sync(|| result = Some(work()));
+        result.unwrap()
+    }
+    #[cfg(not(target_os = "macos"))]
+    { work() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn change_count() -> Option<u64> {
+    use objc::{sel, sel_impl};
+    unsafe {
+        let board: *mut objc::runtime::Object =
+            objc::msg_send![objc::class!(NSPasteboard), generalPasteboard];
+        if board.is_null() { return None; }
+        let count: isize = objc::msg_send![board, changeCount];
+        Some(count as u64)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn change_count() -> Option<u64> {
+    #[link(name = "user32")]
+    extern "system" { fn GetClipboardSequenceNumber() -> u32; }
+    let count = unsafe { GetClipboardSequenceNumber() };
+    (count != 0).then_some(count as u64)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn change_count() -> Option<u64> { None }
 
 fn encode(content: &Content) -> Result<Vec<u8>, String> {
     let encoded = rmp_serde::to_vec(content).map_err(|e| e.to_string())?;
@@ -42,39 +84,65 @@ fn file_snapshot(paths: Vec<PathBuf>) -> Result<Content, String> {
     }
     Ok(Content::Files(files))
 }
-pub fn snapshot() -> Result<Vec<u8>, String> {
+// Only native reads and writes run on the AppKit queue. File I/O and
+// MessagePack processing stay on the connection worker.
+pub enum Native {
+    Text(String),
+    Image(ImageData<'static>),
+    Files(Vec<PathBuf>),
+}
+
+pub fn read() -> Result<Native, String> {
     let mut c = Clipboard::new().map_err(|e| e.to_string())?;
     // Files first: Finder/Explorer can offer a text fallback containing paths.
     if let Ok(paths) = c.get().file_list() {
-        if !paths.is_empty() { return encode(&file_snapshot(paths)?); }
+        if !paths.is_empty() { return Ok(Native::Files(paths)); }
     }
     if let Ok(image) = c.get_image() {
         let pixels = image.width.checked_mul(image.height).ok_or("Image dimensions overflow")?;
         if pixels == 0 || pixels > MAX_IMAGE_PIXELS || image.bytes.len() != pixels * 4 {
             return Err("Image too large or malformed".into());
         }
-        return encode(&Content::Image {
-            width: image.width, height: image.height, rgba: image.bytes.into_owned(),
-        });
+        return Ok(Native::Image(image));
     }
     if let Ok(text) = c.get_text() {
-        return encode(&Content::Text(text));
+        return Ok(Native::Text(text));
     }
     Err("Clipboard has no supported text, image, or file data".into())
 }
-pub fn install(encoded: &[u8]) -> Result<(), String> {
+
+impl Native {
+    pub fn encode(self) -> Result<Vec<u8>, String> {
+        encode(&match self {
+            Self::Text(text) => Content::Text(text),
+            Self::Image(image) => Content::Image {
+                width: image.width, height: image.height, rgba: image.bytes.into_owned(),
+            },
+            Self::Files(paths) => file_snapshot(paths)?,
+        })
+    }
+
+    pub fn install(self) -> Result<(), String> {
+        let mut c = Clipboard::new().map_err(|e| e.to_string())?;
+        match self {
+            Self::Text(text) => c.set_text(text),
+            Self::Image(image) => c.set_image(image),
+            Self::Files(paths) => c.set().file_list(&paths),
+        }.map_err(|e| e.to_string())
+    }
+}
+
+pub fn prepare(encoded: &[u8]) -> Result<Native, String> {
     if encoded.is_empty() || encoded.len() > MAX_BYTES { return Err("Invalid clipboard size".into()); }
     let data: Content = rmp_serde::from_slice(encoded).map_err(|e| e.to_string())?;
-    let mut c = Clipboard::new().map_err(|e| e.to_string())?;
     match data {
-        Content::Text(text) => c.set_text(text).map_err(|e| e.to_string()),
+        Content::Text(text) => Ok(Native::Text(text)),
         Content::Image { width, height, rgba } => {
             let pixels = width.checked_mul(height).ok_or("Image dimensions overflow")?;
             if pixels == 0 || pixels > MAX_IMAGE_PIXELS || pixels.checked_mul(4) != Some(rgba.len()) {
                 return Err("Invalid image dimensions or RGBA length".into());
             }
-            c.set_image(ImageData { width, height, bytes: Cow::Owned(rgba) })
-                .map_err(|e| e.to_string())
+            Ok(Native::Image(ImageData { width, height, bytes: Cow::Owned(rgba) }))
         }
         Content::Files(files) => {
             if files.is_empty() || files.len() > MAX_FILES { return Err("Invalid file list".into()); }
@@ -96,41 +164,44 @@ pub fn install(encoded: &[u8]) -> Result<(), String> {
                 total = total.checked_add(file.bytes.len()).ok_or("File length overflow")?;
                 if total > MAX_BYTES { return Err("Clipboard files exceed 32 MiB".into()); }
                 let mut path = directory.join(&file.name);
-                if path.exists() { path = directory.join(format!("{i}-{}", file.name)); }
+                let mut suffix = i;
+                while path.exists() {
+                    path = directory.join(format!("{suffix}-{}", file.name));
+                    suffix += 1;
+                }
                 std::fs::write(&path, file.bytes).map_err(|e| e.to_string())?;
                 paths.push(path);
             }
-            c.set().file_list(&paths).map_err(|e| e.to_string())
+            Ok(Native::Files(paths))
         }
     }
 }
 
-#[derive(Debug)]
-pub enum Incoming { Begin(u32), Chunk(Vec<u8>), End }
-pub fn receive_loop(rx: std::sync::mpsc::Receiver<Incoming>, on_complete: impl Fn(Vec<u8>)) {
-    let mut pending: Option<(usize, Vec<u8>)> = None;
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            Incoming::Begin(len) => {
-                let len = len as usize;
-                pending = if len > 0 && len <= MAX_BYTES {
-                    Some((len, Vec::with_capacity(len)))
-                } else { None };
-            }
-            Incoming::Chunk(chunk) => {
-                if let Some((expected, data)) = &mut pending {
-                    if chunk.is_empty() || chunk.len() > CHUNK_SIZE ||
-                        chunk.len() > *expected - data.len() {
-                        pending = None;
-                    } else { data.extend_from_slice(&chunk); }
-                }
-            }
-            Incoming::End => {
-                if let Some((expected, data)) = pending.take() {
-                    if data.len() == expected { on_complete(data); }
-                }
+/// Reassemble a single ordered transfer. Bind authorization at Begin, not
+/// End, so a screen switch cannot turn a stale transfer into a new paste.
+#[derive(Default)]
+pub struct Incoming(Option<(u64, usize, Vec<u8>)>);
+
+impl Incoming {
+    pub fn begin(&mut self, epoch: Option<u64>, len: u32) {
+        let len = len as usize;
+        self.0 = epoch.filter(|_| (1..=MAX_BYTES).contains(&len))
+            .map(|epoch| (epoch, len, Vec::with_capacity(len)));
+    }
+
+    pub fn chunk(&mut self, chunk: &[u8]) {
+        if let Some((_, expected, data)) = &mut self.0 {
+            if chunk.is_empty() || chunk.len() > CHUNK_SIZE || chunk.len() > *expected - data.len() {
+                self.0 = None;
+            } else {
+                data.extend_from_slice(chunk);
             }
         }
+    }
+
+    pub fn finish(&mut self) -> Option<(u64, Vec<u8>)> {
+        let (epoch, expected, data) = self.0.take()?;
+        (data.len() == expected).then_some((epoch, data))
     }
 }
 
@@ -146,20 +217,44 @@ mod tests {
     }
     #[test]
     fn chunk_reassembly_requires_complete_bounded_transfer() {
-        use std::sync::{Arc, Mutex, mpsc};
-        let (tx, rx) = mpsc::channel();
-        let completed = Arc::new(Mutex::new(Vec::new()));
-        let out = completed.clone();
-        let thread = std::thread::spawn(move || receive_loop(rx, |bytes| out.lock().unwrap().push(bytes)));
-        tx.send(Incoming::Begin(5)).unwrap();
-        tx.send(Incoming::Chunk(vec![1,2])).unwrap();
-        tx.send(Incoming::Chunk(vec![3,4,5])).unwrap();
-        tx.send(Incoming::End).unwrap();
-        tx.send(Incoming::Begin(2)).unwrap();
-        tx.send(Incoming::Chunk(vec![0,0,0])).unwrap();
-        tx.send(Incoming::End).unwrap();
-        drop(tx);
-        thread.join().unwrap();
-        assert_eq!(*completed.lock().unwrap(), vec![vec![1,2,3,4,5]]);
+        let mut incoming = Incoming::default();
+        incoming.begin(Some(7), 5);
+        incoming.chunk(&[1,2]);
+        incoming.chunk(&[3,4,5]);
+        assert_eq!(incoming.finish(), Some((7, vec![1,2,3,4,5])));
+        assert_eq!(incoming.finish(), None);
+        for (epoch, size) in [(Some(1), 2), (Some(1), 4), (None, 3), (Some(1), 0),
+                              (Some(1), MAX_BYTES as u32 + 1)] {
+            incoming.begin(epoch, size);
+            incoming.chunk(&[0,0,0]);
+            assert!(incoming.finish().is_none());
+        }
+    }
+
+    #[test]
+    fn duplicate_file_names_never_overwrite_previous_files() {
+        let data = Content::Files(["a", "2-a", "a"].into_iter().enumerate()
+            .map(|(i, name)| FileData { name: name.into(), bytes: vec![i as u8, 255] })
+            .collect());
+        let Native::Files(paths) = prepare(&encode(&data).unwrap()).unwrap() else { panic!() };
+        assert_eq!(paths.len(), 3);
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(std::fs::read(path).unwrap(), vec![i as u8, 255]);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(paths[0].parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn high_bytes_fit_and_legacy_arrays_still_decode() {
+        let data = Content::Image { width: 1024, height: 1, rgba: vec![255; 4096] };
+        let encoded = encode(&data).unwrap();
+        assert!(encoded.len() < 4096 + 64);
+        assert_eq!(rmp_serde::from_slice::<Content>(&encoded).unwrap(), data);
+        #[derive(Serialize)]
+        enum Legacy { Files(Vec<(String, Vec<u8>)>) }
+        let old = rmp_serde::to_vec(&Legacy::Files(vec![("a".into(), vec![255])])).unwrap();
+        assert_eq!(rmp_serde::from_slice::<Content>(&old).unwrap(),
+            Content::Files(vec![FileData { name: "a".into(), bytes: vec![255] }]));
     }
 }

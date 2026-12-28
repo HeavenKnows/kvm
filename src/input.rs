@@ -143,8 +143,11 @@ impl Chord {
         self.mods==CTRL && matches!(self.key,
             Key::LeftArrow|Key::RightArrow|Key::UpArrow|Key::DownArrow)
     }
+    pub fn paste(os:Platform)->Self{
+        Self{key:Key::KeyV,mods:match os{Platform::Windows=>CTRL,Platform::Mac=>META}}
+    }
     pub fn is_paste(self,os:Platform)->bool{
-        self.key==Key::KeyV && self.native_primary(os)
+        self==Self::paste(os)
     }
     pub fn is_copy(self,os:Platform)->bool{
         matches!(self.key,Key::KeyC|Key::KeyX) && self.native_primary(os)

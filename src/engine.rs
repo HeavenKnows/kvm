@@ -15,21 +15,13 @@ fn paste_action(remote:bool, owner:Owner, enabled:bool)->PasteAction {
     }
 }
 
-fn should_install_incoming_clipboard(enabled:bool,ready:bool,active:bool,receiver:bool)->bool {
-    enabled && ready && active==receiver
+fn clipboard_allowed(enabled:bool,ready:bool,active:bool,expected_active:bool)->bool {
+    enabled && ready && active==expected_active
 }
 
-fn should_notify_clipboard_change(enabled:bool,ready:bool,receiver:bool)->bool {
-    enabled && ready && receiver
-}
+mod clipboard_sync;
+use clipboard_sync::{ClipboardLink,ClipboardState};
 
-/// AppKit pasteboard operations must run on the macOS GUI thread; sending
-/// requests here never holds any display or session lock while awaiting them.
-#[cfg(target_os="macos")]
-pub enum ClipboardUiJob {
-    Snapshot(mpsc::SyncSender<Result<Vec<u8>,String>>),
-    Install(Vec<u8>,mpsc::SyncSender<Result<(),String>>),
-}
 #[derive(Default)]
 struct WheelScale {x:f32,y:f32}
 impl WheelScale {
@@ -127,15 +119,9 @@ pub struct Shared {
     socket:Mutex<Option<TcpStream>>,
     capture_started:AtomicBool,
     native_started:AtomicBool,
-    paste_sender:Mutex<Option<SyncSender<()>>>,
-    #[cfg(target_os="macos")]
-    clipboard_ui_tx:Mutex<Option<mpsc::Sender<ClipboardUiJob>>>,
-    #[cfg(target_os="macos")]
-    clipboard_ui_ctx:Mutex<Option<eframe::egui::Context>>,
-    pub clipboard:AtomicBool,
+    clipboard:Mutex<ClipboardState>,
     pub shortcuts:RwLock<input::ShortcutTable>,
     pub side_buttons_native:AtomicBool,
-    owner:Mutex<Owner>,
     pending_dx:AtomicI32,
     pending_dy:AtomicI32,
     entry_local:Mutex<(i32,i32)>,
@@ -178,72 +164,16 @@ impl Shared {
             ready:AtomicBool::new(false),started:AtomicBool::new(false),
             session_ever_ready:AtomicBool::new(false),
             last_hook_mouse_ms:AtomicU64::new(0),
-            capture_started:AtomicBool::new(false),paste_sender:Mutex::new(None),
-            #[cfg(target_os="macos")]
-            clipboard_ui_tx:Mutex::new(None),
-            #[cfg(target_os="macos")]
-            clipboard_ui_ctx:Mutex::new(None),
+            capture_started:AtomicBool::new(false),
             stop_requested:AtomicBool::new(false),
             network_changed:AtomicBool::new(false),socket:Mutex::new(None),
             native_started:AtomicBool::new(false),
-            clipboard:AtomicBool::new(s.clipboard),
+            clipboard:Mutex::new(ClipboardState::new(s.clipboard)),
             shortcuts:RwLock::new(input::ShortcutTable::compile(&s.shortcut_mappings)),
             side_buttons_native:AtomicBool::new(s.side_buttons_native),
-            owner:Mutex::new(Owner::Local),
             pending_dx:AtomicI32::new(0), pending_dy:AtomicI32::new(0),
             entry_local:Mutex::new((w/2,h/2)),out:Mutex::new(None),
         })
-    }
-    #[cfg(target_os="macos")]
-    pub fn set_clipboard_ui_sender(&self,tx:mpsc::Sender<ClipboardUiJob>){
-        *self.clipboard_ui_tx.lock().unwrap()=Some(tx);
-    }
-    #[cfg(target_os="macos")]
-    pub fn set_clipboard_context(&self,ctx:eframe::egui::Context){
-        *self.clipboard_ui_ctx.lock().unwrap()=Some(ctx);
-    }
-    #[cfg(target_os="macos")]
-    fn clipboard_gui(&self,job:ClipboardUiJob)->Result<(),String>{
-        let tx=self.clipboard_ui_tx.lock().unwrap().clone()
-            .ok_or("Clipboard GUI channel is not initialized")?;
-        tx.send(job).map_err(|_|"Clipboard GUI channel closed".to_string())?;
-        if let Some(ctx)=self.clipboard_ui_ctx.lock().unwrap().as_ref(){
-            ctx.request_repaint();
-        }
-        Ok(())
-    }
-    fn read_clipboard(&self)->Result<Vec<u8>,String>{
-        #[cfg(target_os="macos")]
-        {
-            let (tx,rx)=mpsc::sync_channel(1);
-            self.clipboard_gui(ClipboardUiJob::Snapshot(tx))?;
-            return rx.recv_timeout(Duration::from_secs(10))
-                .map_err(|e|format!("Clipboard GUI read timed out: {e}"))?;
-        }
-        #[cfg(not(target_os="macos"))]
-        {clipboard::snapshot()}
-    }
-    /// Report native pasteboard changes that bypass keyboard shortcuts (for example,
-    /// browser Clipboard API writes). Only a receiver can announce the remote side.
-    pub fn notify_local_clipboard_changed(&self){
-        if should_notify_clipboard_change(
-            self.clipboard.load(Ordering::Relaxed),
-            self.ready.load(Ordering::SeqCst),
-            self.is_receiver.load(Ordering::SeqCst),
-        ){
-            self.send(Wire::ClipboardChanged);
-        }
-    }
-    fn write_clipboard(&self,data:Vec<u8>)->Result<(),String>{
-        #[cfg(target_os="macos")]
-        {
-            let (tx,rx)=mpsc::sync_channel(1);
-            self.clipboard_gui(ClipboardUiJob::Install(data,tx))?;
-            return rx.recv_timeout(Duration::from_secs(10))
-                .map_err(|e|format!("Clipboard GUI write timed out: {e}"))?;
-        }
-        #[cfg(not(target_os="macos"))]
-        {clipboard::install(&data)}
     }
     pub fn hook_mouse_idle_ms(&self)->Option<u64>{
         let last=self.last_hook_mouse_ms.load(Ordering::Relaxed);
@@ -377,10 +307,11 @@ impl Shared {
         Ok(())
     }
     fn shutdown_peer(&self) {
-        self.active.store(false,Ordering::SeqCst);
+        self.set_active(false);
         self.pending_enter.store(false,Ordering::SeqCst);
         *self.pending_enter_since.lock().unwrap()=None;
         self.ready.store(false,Ordering::SeqCst);
+        self.clipboard.lock().unwrap().disconnect();
         self.rtt_ms.store(u64::MAX,Ordering::Relaxed);
         self.rtt_peak_ms.store(0,Ordering::Relaxed);
         if let Some(sock)=self.socket.lock().unwrap().take(){
@@ -390,7 +321,7 @@ impl Shared {
     /// User-initiated disconnect; receiver keeps listening for the next client.
     pub fn disconnect_peer(&self){
         self.pending_enter.store(false,Ordering::SeqCst);
-        let was_remote=self.active.swap(false,Ordering::SeqCst);
+        let was_remote=self.set_active(false);
         if was_remote && !self.is_receiver.load(Ordering::SeqCst) { self.return_cursor(); }
         self.shutdown_peer();
         self.info(UiStatus::UserDisconnected);
@@ -406,7 +337,7 @@ impl Shared {
         if dx==0 && dy==0 {return;}
         if let Some(tx)=self.out.lock().unwrap().as_ref(){
             if tx.try_send(Wire::MoveBy{dx,dy}).is_err(){
-                self.active.store(false,Ordering::SeqCst);
+                self.set_active(false);
                 self.info(UiStatus::MotionOverflow);
             }
         }
@@ -416,7 +347,7 @@ impl Shared {
         self.flush_motion();
         if let Some(tx)=self.out.lock().unwrap().as_ref(){
             if tx.try_send(msg).is_err(){
-                self.active.store(false,Ordering::SeqCst);
+                self.set_active(false);
                 self.info(UiStatus::QueueOverflow);
             }
         }
@@ -433,12 +364,10 @@ impl Shared {
         simulate(EventType::MouseMove{x:(x+ox) as f64,y:(y+oy) as f64});
     }
     fn close(&self){
-        self.active.store(false,Ordering::SeqCst);
+        self.set_active(false);
         self.ready.store(false,Ordering::SeqCst);
         self.shutdown_peer();
         self.out.lock().unwrap().take();
-        self.paste_sender.lock().unwrap().take();
-        *self.owner.lock().unwrap() = Owner::Local;
         self.pending_dx.store(0,Ordering::Relaxed);
         self.pending_dy.store(0,Ordering::Relaxed);
         *self.motion_fraction.lock().unwrap()=MotionScale::default();
@@ -521,80 +450,28 @@ fn release_keys(held:&mut HashSet<Key>){
         let _=inject_key(key,false,held);
     }
 }
-fn paste_hotkey(os:Platform){
+fn paste_hotkey()->Result<(),String>{
     #[cfg(target_os="macos")]
-    if os==Platform::Mac {
-        let _=crate::native_keyboard::paste();
-        return;
+    { crate::native_keyboard::paste() }
+    #[cfg(not(target_os="macos"))]
+    {
+        // The physical Ctrl may still be down. A synthetic Ctrl-up would
+        // break the next paste if the user holds Ctrl and taps V twice.
+        #[cfg(target_os="windows")]
+        let held = {
+            #[link(name="user32")]
+            extern "system" { fn GetAsyncKeyState(key:i32)->i16; }
+            unsafe { GetAsyncKeyState(0x11) < 0 }
+        };
+        #[cfg(not(target_os="windows"))]
+        let held = false;
+        let keys=HashSet::new();
+        if !held { inject_key(Key::ControlLeft,true,&keys)?; }
+        let down=inject_key(Key::KeyV,true,&keys);
+        let up=inject_key(Key::KeyV,false,&keys);
+        if !held { inject_key(Key::ControlLeft,false,&keys)?; }
+        down.and(up)
     }
-    let primary=match os {Platform::Windows=>Key::ControlLeft,Platform::Mac=>Key::MetaLeft};
-    simulate(EventType::KeyPress(primary));
-    simulate(EventType::KeyPress(Key::KeyV));
-    simulate(EventType::KeyRelease(Key::KeyV));
-    simulate(EventType::KeyRelease(primary));
-}
-
-fn clipboard_send_packet(shared:&Shared,mut packet:Wire)->bool {
-    // File/image chunks are sent only by workers; leave room for input and
-    // mouse events instead of filling the 2048-frame network queue.
-    let tx=match shared.out.lock().unwrap().clone(){
-        Some(tx)=>tx,None=>return false
-    };
-    for _ in 0..100 {
-        if !shared.ready.load(Ordering::Relaxed){return false;}
-        match tx.try_send(packet) {
-            Ok(())=>return true,
-            Err(mpsc::TrySendError::Full(value))=>{
-                packet=value;
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(mpsc::TrySendError::Disconnected(_))=>return false,
-        }
-    }
-    shared.info(UiStatus::QueueOverflow);
-    false
-}
-fn send_clipboard_snapshot(shared:&Shared){
-    let bytes=match shared.read_clipboard(){
-        Ok(data)=>data,
-        Err(_)=>{shared.info(UiStatus::ClipboardUnavailable);return;}
-    };
-    if !clipboard_send_packet(shared,Wire::ClipboardBegin{bytes:bytes.len() as u32}){return;}
-    for chunk in bytes.chunks(clipboard::CHUNK_SIZE){
-        if !clipboard_send_packet(shared,Wire::ClipboardChunk(chunk.to_vec())){return;}
-        // Do not saturate the same TCP stream carrying real-time cursor input.
-        std::thread::sleep(Duration::from_millis(4));
-    }
-    let _=clipboard_send_packet(shared,Wire::ClipboardEnd);
-}
-fn start_clipboard_inbound(shared:Arc<Shared>)->mpsc::Sender<clipboard::Incoming>{
-    let (tx,rx)=mpsc::channel();
-    std::thread::spawn(move || clipboard::receive_loop(rx,|bytes|{
-        // The clipboard toggle gates both directions. In particular, never
-        // let an in-flight remote transfer overwrite the local pasteboard
-        // after the user has disabled clipboard sharing.
-        let receiver=shared.is_receiver.load(Ordering::SeqCst);
-        if !should_install_incoming_clipboard(
-            shared.clipboard.load(Ordering::Relaxed),
-            shared.ready.load(Ordering::SeqCst),
-            shared.active.load(Ordering::SeqCst),
-            receiver,
-        ){return;}
-        match shared.write_clipboard(bytes){
-            Ok(())=>{
-                if !receiver {*shared.owner.lock().unwrap()=Owner::Local;}
-                // Allow Finder/Explorer to observe the new pasteboard flavor.
-                std::thread::sleep(Duration::from_millis(30));
-                if shared.clipboard.load(Ordering::Relaxed)
-                    && shared.ready.load(Ordering::SeqCst)
-                    && shared.active.load(Ordering::SeqCst)==receiver {
-                    paste_hotkey(Platform::local());
-                }
-            }
-            Err(_)=>shared.info(UiStatus::ClipboardInvalid),
-        }
-    }));
-    tx
 }
 
 // The receiver keeps listening after a client disconnects. Only one client is
@@ -661,24 +538,16 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                 shared.shutdown_peer();
                 break;
             }
-            *shared.out.lock().unwrap()=Some(tx);
-            shared.ready.store(true,Ordering::SeqCst);
+            *shared.out.lock().unwrap()=Some(tx.clone());
             shared.info(UiStatus::ConnectedPeer(peer.to_string()));
             shared.send(Wire::Hello{os:Platform::local(),screen:shared.local_screen(),displays:shared.local_displays().clone()});
             let receiver_displays=shared.local_displays();
             let mut mouse=(shared.local_screen().w/2,shared.local_screen().h/2);
-            let mut pressed=HashSet::<Key>::new();
+            let pressed=Arc::new(Mutex::new(HashSet::<Key>::new()));
             let mut buttons=HashSet::<rdev::Button>::new();
             let mut return_display=receiver_displays[0];
-            let incoming_clipboard=start_clipboard_inbound(shared.clone());
-            let (clipboard_request_tx,clipboard_request_rx)=mpsc::sync_channel::<()>(4);
-            let clipboard_sender=shared.clone();
-            std::thread::spawn(move||{
-                while clipboard_request_rx.recv().is_ok(){
-                    if !clipboard_sender.ready.load(Ordering::Relaxed){break;}
-                    send_clipboard_snapshot(&clipboard_sender);
-                }
-            });
+            let mut clipboard_link=ClipboardLink::start(&shared,tx,Some(pressed.clone()));
+            shared.ready.store(true,Ordering::SeqCst);
             let mut buffered=None::<Wire>;
             let mut armed_return=false;
             let mut first_motion_seen=false;
@@ -703,7 +572,7 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                         // boundary if the receiver does not get MoveBy messages.
                         if shared.active.load(Ordering::Relaxed) && !first_motion_seen
                             && entered_at.is_some_and(|t|t.elapsed()>Duration::from_secs(3)){
-                            shared.active.store(false,Ordering::SeqCst);
+                            shared.set_active(false);
                             shared.send(Wire::Back);
                             shared.info(UiStatus::MouseNoMovement);
                             entered_at=None;
@@ -744,7 +613,7 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                         // cursor. Its coordinates must be in logical points.
                         match native_cursor::move_and_notify(mouse.0,mouse.1){
                             Ok(())=>{
-                                shared.active.store(true,Ordering::SeqCst);
+                                shared.set_active(true);
                                 armed_return=false;
                                 first_motion_seen=false;
                                 entered_at=Some(std::time::Instant::now());
@@ -752,16 +621,16 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                                 shared.send(Wire::EnterAck{accepted:true});
                             }
                             Err(e)=>{
-                                shared.active.store(false,Ordering::SeqCst);
+                                shared.set_active(false);
                                 shared.info(UiStatus::InputHookFailed(e));
                                 shared.send(Wire::EnterAck{accepted:false});
                             }
                         }
                     }
                     Wire::Back=>{
-                        shared.active.store(false,Ordering::SeqCst);
+                        shared.set_active(false);
                         entered_at=None;
-                        release_keys(&mut pressed);
+                        release_keys(&mut pressed.lock().unwrap());
                         for b in buttons.drain(){
                             if let Err(e)=native_cursor::button_event(b,false,mouse.0,mouse.1){
                                 shared.mouse_injection_failures.fetch_add(1,Ordering::Relaxed);
@@ -790,7 +659,7 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                             native_cursor::drag_to(mouse.0,mouse.1,button)
                         }else{native_cursor::move_and_notify(mouse.0,mouse.1)};
                         if let Err(e)=moved{
-                            shared.active.store(false,Ordering::SeqCst);
+                            shared.set_active(false);
                             shared.info(UiStatus::InputHookFailed(e));
                             shared.send(Wire::Back);
                             continue;
@@ -807,10 +676,10 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                             armed_return=true;
                         }else if armed_return && return_display.contains(mouse.0,mouse.1)
                             && layout.returning(relative.0,relative.1,size){
-                            shared.active.store(false,Ordering::SeqCst);
+                            shared.set_active(false);
                             shared.send(Wire::Back);
                             shared.info(UiStatus::Returned);
-                            release_keys(&mut pressed);
+                            release_keys(&mut pressed.lock().unwrap());
                             for b in buttons.drain(){
                             if let Err(e)=native_cursor::button_event(b,false,mouse.0,mouse.1){
                                 shared.mouse_injection_failures.fetch_add(1,Ordering::Relaxed);
@@ -821,7 +690,7 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                     }
                     Wire::Shortcut(chord) if shared.active.load(Ordering::Relaxed)=>{
                         shared.shortcuts_injected.fetch_add(1,Ordering::Relaxed);
-                        if let Err(e)=perform_shortcut(chord,&pressed){
+                        if let Err(e)=perform_shortcut(chord,&pressed.lock().unwrap()){
                             shared.shortcuts_failed.fetch_add(1,Ordering::Relaxed);
                             shared.info(UiStatus::InputHookFailed(e));
                         }
@@ -870,6 +739,7 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                                 buttons.remove(&b);
                             }
                             EventType::KeyPress(k)=>{
+                                let mut pressed=pressed.lock().unwrap();
                                 let new=pressed.insert(k);
                                 #[cfg(target_os="macos")]
                                 if !new && crate::native_keyboard::is_modifier(k){continue;}
@@ -879,6 +749,7 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                                 }
                             }
                             EventType::KeyRelease(k)=>{
+                                let mut pressed=pressed.lock().unwrap();
                                 if pressed.remove(&k){
                                     if let Err(e)=inject_key(k,false,&pressed){
                                         shared.info(UiStatus::InputHookFailed(e));
@@ -894,26 +765,11 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                             other=>simulate(other),
                         }
                     }
-                    Wire::ClipboardChanged=>{
-                        *shared.owner.lock().unwrap()=Owner::Remote;
-                    }
-                    Wire::ClipboardRequest if shared.clipboard.load(Ordering::Relaxed)=>{
-                        let _=clipboard_request_tx.try_send(());
-                    }
-                    Wire::ClipboardBegin{bytes}=>{
-                        let _=incoming_clipboard.send(clipboard::Incoming::Begin(bytes));
-                    }
-                    Wire::ClipboardChunk(bytes)=>{
-                        let _=incoming_clipboard.send(clipboard::Incoming::Chunk(bytes));
-                    }
-                    Wire::ClipboardEnd=>{
-                        let _=incoming_clipboard.send(clipboard::Incoming::End);
-                    }
                     Wire::Ping(tick)=>shared.send(Wire::Pong(tick)),
-                    _=>{}
+                    other=>clipboard_link.handle(&shared,other),
                 }
             }
-            release_keys(&mut pressed);
+            release_keys(&mut pressed.lock().unwrap());
             for b in buttons {
                 if let Err(e)=native_cursor::button_event(b,false,mouse.0,mouse.1){
                     shared.mouse_injection_failures.fetch_add(1,Ordering::Relaxed);
@@ -948,7 +804,7 @@ pub fn start_client(shared:Arc<Shared>, s:Settings){
             let result=client_session(&shared,s.clone());
             // Return local pointer ownership before each reconnect. The
             // remote peer may have dropped while the cursor was captured.
-            if shared.active.swap(false,Ordering::SeqCst){shared.return_cursor();}
+            if shared.set_active(false){shared.return_cursor();}
             // A timeout/shutdown may have cleared ready before we arrive here.
             let session_was_ready=shared.session_ever_ready.swap(false,Ordering::SeqCst);
             successfully_connected |= session_was_ready;
@@ -1019,7 +875,7 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
     let (tx,rx,_control,fault)=wire::connect(stream,&s.secret,true)
         .map_err(|e|UiStatus::PairingFailed(e.to_string()))?;
     if shared.stop_requested.load(Ordering::SeqCst){return Err(UiStatus::UserDisconnected);}
-    *shared.out.lock().unwrap()=Some(tx);
+    *shared.out.lock().unwrap()=Some(tx.clone());
     shared.info(UiStatus::AwaitingInfo);
 
     // Never leave the UI permanently in "Connecting" if the receiver never
@@ -1047,11 +903,9 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
             return Err(UiStatus::InputHookFailed(e));
         }
     }
-    let (paste_tx,paste_rx)=mpsc::sync_channel::<()>(16);
-    *shared.paste_sender.lock().unwrap()=Some(paste_tx);
+    let mut clipboard_link=ClipboardLink::start(shared,tx,None);
     shared.ready.store(true,Ordering::SeqCst);
     shared.session_ever_ready.store(true,Ordering::SeqCst);
-    *shared.owner.lock().unwrap()=Owner::Local;
     shared.info(UiStatus::Ready);
 
     // Install a single long-lived global input grab per process. Reconnects
@@ -1061,14 +915,6 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
         std::thread::spawn(move || capture(grab_shared));
     }
 
-    let work_shared=shared.clone();
-    std::thread::spawn(move ||{
-        while paste_rx.recv().is_ok(){
-            if !work_shared.ready.load(Ordering::Relaxed){break;}
-            send_clipboard_snapshot(&work_shared);
-        }
-    });
-    let incoming_clipboard=start_clipboard_inbound(shared.clone());
     let motion_shared=shared.clone();
     std::thread::spawn(move ||{
         let mut last_probe=Instant::now()-Duration::from_secs(1);
@@ -1105,7 +951,7 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
                 if heartbeat_timed_out(last_pong,Instant::now()){
                     // The user might be on the remote screen: release the
                     // input grab before warping the pointer home.
-                    if shared.active.swap(false,Ordering::SeqCst){
+                    if shared.set_active(false){
                         shared.return_cursor();
                     }
                     shared.shutdown_peer();
@@ -1130,7 +976,7 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
                 if shared.pending_enter.swap(false,Ordering::SeqCst){
                     *shared.pending_enter_since.lock().unwrap()=None;
                     if accepted {
-                        shared.active.store(true,Ordering::SeqCst);
+                        shared.set_active(true);
                         shared.info(UiStatus::Ready);
                     } else {
                         shared.info(UiStatus::MouseEntryRejected);
@@ -1143,23 +989,11 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
             Wire::Back=>{
                 shared.pending_enter.store(false,Ordering::SeqCst);
                 *shared.pending_enter_since.lock().unwrap()=None;
-                shared.active.store(false,Ordering::SeqCst);
+                shared.set_active(false);
                 shared.return_cursor();
                 shared.info(UiStatus::Returned);
             }
-            Wire::ClipboardChanged=>{
-                *shared.owner.lock().unwrap()=Owner::Remote;
-            }
-            Wire::ClipboardBegin{bytes}=>{
-                let _=incoming_clipboard.send(clipboard::Incoming::Begin(bytes));
-            }
-            Wire::ClipboardChunk(bytes)=>{
-                let _=incoming_clipboard.send(clipboard::Incoming::Chunk(bytes));
-            }
-            Wire::ClipboardEnd=>{
-                let _=incoming_clipboard.send(clipboard::Incoming::End);
-            }
-            _=>{}
+            other=>clipboard_link.handle(shared,other),
         }
     }
     if shared.stop_requested.load(Ordering::SeqCst){Ok(())}
@@ -1194,7 +1028,7 @@ fn capture(shared:Arc<Shared>) {
                 p.lock().unwrap().insert(k);
                 if k==Key::F12 && (remote || hook_shared.pending_enter.swap(false,Ordering::SeqCst)) {
                     skip_emergency.store(true,Ordering::SeqCst);
-                    hook_shared.active.store(false,Ordering::SeqCst);
+                    hook_shared.set_active(false);
                     *hook_shared.pending_enter_since.lock().unwrap()=None;
                     hook_shared.send(Wire::Back);
                     hook_shared.return_cursor();
@@ -1209,30 +1043,10 @@ fn capture(shared:Arc<Shared>) {
                         me,target,k,&p.lock().unwrap())
                 }else{None};
                 let actual=if remote{mapped.unwrap_or(source_chord)}else{source_chord};
-                if actual.is_copy(if remote{target}else{me}){
-                    *hook_shared.owner.lock().unwrap()=
-                        if remote{Owner::Remote}else{Owner::Local};
-                }
-                let is_paste=actual.is_paste(if remote{target}else{me});
-                if is_paste {
-                    let owner=*hook_shared.owner.lock().unwrap();
-                    let action=paste_action(remote,owner,
-                        hook_shared.clipboard.load(Ordering::Relaxed));
-                    match action {
-                        PasteAction::SendLocalClipboard=>{
-                            ignored.lock().unwrap().insert(k);
-                            if let Some(tx)=hook_shared.paste_sender.lock().unwrap().as_ref(){
-                                let _=tx.try_send(());
-                            }
-                            return None;
-                        }
-                        PasteAction::RequestRemoteClipboard=>{
-                            ignored.lock().unwrap().insert(k);
-                            hook_shared.send(Wire::ClipboardRequest);
-                            return None;
-                        }
-                        PasteAction::Native=>{}
-                    }
+                if actual.is_copy(target){hook_shared.clipboard_copy(remote);}
+                if actual.is_paste(target) && hook_shared.clipboard_paste(remote) {
+                    ignored.lock().unwrap().insert(k);
+                    return None;
                 }
                 if let Some(target_chord)=mapped {
                     ignored.lock().unwrap().insert(k);
@@ -1355,20 +1169,14 @@ mod tests {
         assert_eq!(paste_action(true,Owner::Remote,true),PasteAction::Native);
         assert_eq!(paste_action(true,Owner::Local,false),PasteAction::Native);
     }
-    #[test] fn native_clipboard_change_notification_requires_enabled_ready_receiver(){
-        assert!(should_notify_clipboard_change(true,true,true));
-        assert!(!should_notify_clipboard_change(false,true,true));
-        assert!(!should_notify_clipboard_change(true,false,true));
-        assert!(!should_notify_clipboard_change(true,true,false));
-    }
     #[test] fn incoming_clipboard_requires_enabled_ready_and_correct_side(){
-        assert!(should_install_incoming_clipboard(true,true,false,false));
-        assert!(should_install_incoming_clipboard(true,true,true,true));
-        assert!(!should_install_incoming_clipboard(false,true,false,false));
-        assert!(!should_install_incoming_clipboard(false,true,true,true));
-        assert!(!should_install_incoming_clipboard(true,false,false,false));
-        assert!(!should_install_incoming_clipboard(true,true,true,false));
-        assert!(!should_install_incoming_clipboard(true,true,false,true));
+        assert!(clipboard_allowed(true,true,false,false));
+        assert!(clipboard_allowed(true,true,true,true));
+        assert!(!clipboard_allowed(false,true,false,false));
+        assert!(!clipboard_allowed(false,true,true,true));
+        assert!(!clipboard_allowed(true,false,false,false));
+        assert!(!clipboard_allowed(true,true,true,false));
+        assert!(!clipboard_allowed(true,true,false,true));
     }
 }
 
