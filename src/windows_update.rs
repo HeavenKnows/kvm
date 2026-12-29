@@ -5,17 +5,17 @@
 use std::{
     ffi::{c_void,OsStr,OsString},
     fs::{self,File,OpenOptions},
-    io::{Read,Write},
+    io::Read,
     os::windows::ffi::OsStrExt,
     path::{Path,PathBuf},
     process::{Command,Stdio},
     time::{SystemTime,UNIX_EPOCH},
 };
 use sha2::{Digest,Sha256};
+use crate::windows_download::{self,MAX_BYTES};
 
 const API:&str="https://api.github.com/repos/HeavenKnows/kvm/releases?per_page=20";
 const NAME:&str="kvm.exe";
-const MAX_BYTES:u64=250_000_000;
 
 #[derive(Debug,Clone)]
 pub struct Release{
@@ -60,18 +60,18 @@ fn parse_releases(data:&[u8],current:&str)->Result<Option<Release>,String>{
 }
 
 pub fn check_latest()->Result<Option<Release>,String>{
-    let out=Command::new("curl.exe")
-        .args(["--fail","--location","--silent","--show-error",
-            "--connect-timeout","6","--max-time","20",
-            "--proto","=https","--proto-redir","=https",
-            "--header","Accept: application/vnd.github+json",
-            "--header","User-Agent: kvm-windows-updater",API])
-        .creation_flags_no_window()
+    let current=env!("CARGO_PKG_VERSION");
+    if windows_download::feed_is_current(current){return Ok(None);}
+    let (mut cmd,source)=windows_download::curl();
+    let out=cmd
+        .args(["--max-time","30","--max-filesize","2000000",
+            "--no-fail","--write-out","%{http_code}",
+            "--header","Accept: application/vnd.github+json",API])
         .output().map_err(|e|format!("无法运行 Windows curl：{e}"))?;
     if !out.status.success(){
-        return Err(format!("检查更新失败：{}",String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("检查更新失败（{source}）：{}",String::from_utf8_lossy(&out.stderr).trim()));
     }
-    parse_releases(&out.stdout,env!("CARGO_PKG_VERSION"))
+    parse_releases(windows_download::api_body(&out.stdout,source)?,current)
 }
 trait NoWindow {
     fn creation_flags_no_window(&mut self)->&mut Self;
@@ -120,27 +120,10 @@ pub fn download_release(release:&Release,folder:&str)->Result<PathBuf,String>{
     if path.is_file() && verify_exe(&path,&release.digest).is_ok(){
         return Ok(path); // Reuse exactly matching verified installer.
     }
-    let part=path.with_extension("exe.part");
-    if part.exists(){fs::remove_file(&part).map_err(|e|format!("无法清理下载临时文件：{e}"))?;}
-    let result=(||{
-        let out=Command::new("curl.exe")
-            .args(["--fail","--location","--silent","--show-error",
-                "--connect-timeout","10","--max-time","240",
-                "--proto","=https","--proto-redir","=https",
-                "--max-filesize","250000000",
-                "--header","User-Agent: kvm-windows-updater"])
-            .arg("--output").arg(&part).arg(&release.url)
-            .creation_flags_no_window().output()
-            .map_err(|e|format!("Windows 下载工具无法启动：{e}"))?;
-        if !out.status.success(){
-            return Err(format!("下载失败：{}",String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        verify_exe(&part,&release.digest)?;
-        crate::update_cache::replace_verified(&part,&path)?;
-        Ok(path.clone())
-    })();
-    if result.is_err(){let _=fs::remove_file(&part);}
-    result
+    windows_download::download(&path,&release.digest,
+        |part,resume|windows_download::fetch(&release.url,part,resume),
+        |part|verify_exe(part,&release.digest))?;
+    Ok(path)
 }
 
 #[link(name="kernel32")]
@@ -318,6 +301,7 @@ pub fn begin_install(source:&Path,digest:&str)->Result<(),String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    use std::io::Write;
     #[test]
     fn semver_digest_and_url_validation(){
         let data=serde_json::json!([

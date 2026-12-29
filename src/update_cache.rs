@@ -21,11 +21,8 @@ pub fn prepare(root:&str,name:&str)->Result<PathBuf,String>{
     Ok(path)
 }
 pub fn replace_verified(part:&Path,dest:&Path)->Result<(),String>{
-    // Staged file MUST be verified before this function is called. Windows
-    // cannot atomically rename over an existing file, unlike Unix.
-    if dest.exists(){
-        std::fs::remove_file(dest).map_err(|e|format!("无法覆盖旧更新包：{e}"))?;
-    }
+    // Staging and destination share a directory. Let rename replace the
+    // existing file in one operation so a failed move preserves the cache.
     std::fs::rename(part,dest).map_err(|e|format!("无法保存更新包：{e}"))
 }
 #[cfg(target_os="macos")]
@@ -89,6 +86,18 @@ mod tests{
             parent.join("kvm-updates").join("kvm.exe"));
         assert!(package_path("relative","kvm.exe").is_err());
         assert!(package_path("","../../other.exe").is_err());
+    }
+    #[test]
+    fn failed_promotion_preserves_last_verified_package(){
+        let base=std::env::temp_dir().join(format!("kvm-cache-failure-{}",std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let dest=base.join("kvm.exe");
+        std::fs::write(&dest,b"verified").unwrap();
+        let result=replace_verified(&base.join("missing.part"),&dest);
+        let previous=std::fs::read(&dest);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(result.is_err());
+        assert_eq!(previous.unwrap(),b"verified");
     }
     #[test]
     fn verified_replacement_does_not_accumulate_versions(){

@@ -21,10 +21,10 @@ fn status_icon() -> Result<Icon, String> {
     // Small pair of overlapping displays, drawn using the alpha channel.
     for y in 0..h {
         for x in 0..w {
-            let a=(x>=1 && x<=12 && (y==3 || y==12))
-                || (y>=3 && y<=12 && (x==1 || x==12))
-                || (x>=7 && x<=18 && (y==7 || y==16))
-                || (y>=7 && y<=16 && (x==7 || x==18));
+            let a=((1..=12).contains(&x) && (y==3 || y==12))
+                || ((3..=12).contains(&y) && (x==1 || x==12))
+                || ((7..=18).contains(&x) && (y==7 || y==16))
+                || ((7..=16).contains(&y) && (x==7 || x==18));
             let i=((y*w+x)*4) as usize;
             if a { rgba[i]=0;rgba[i+1]=0;rgba[i+2]=0;rgba[i+3]=255; }
         }
@@ -58,10 +58,11 @@ impl MacMenuBar {
                 // call AppKit from this menu event handler thread.
                 ctx.request_repaint();
             } else if e.id==disconnect_id {
-                if state.ready.load(Ordering::SeqCst) { state.disconnect_peer(); }
+                if state.started.load(Ordering::SeqCst) { state.disconnect_session(); }
                 ctx.request_repaint();
             } else if e.id==quit_id {
                 will_quit.store(true,Ordering::SeqCst);
+                state.stop();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 ctx.request_repaint();
             }
@@ -89,14 +90,14 @@ impl MacMenuBar {
 /// Make the settings window visible when running as an LSUIElement accessory
 /// (no Dock or Cmd+Tab). Must run on the macOS main thread.
 pub fn activate_app(){
-    // objc::msg_send! expands to sel!, which must be explicitly in scope.
-    use objc::{sel,sel_impl};
-    unsafe {
-        let cls=objc::class!(NSApplication);
-        let app:*mut objc::runtime::Object=objc::msg_send![cls,sharedApplication];
-        if !app.is_null(){
-            #[allow(deprecated)]
-            let _:()=objc::msg_send![app,activateIgnoringOtherApps: 1_i8];
-        }
+    if let Some(main)=objc2::MainThreadMarker::new(){
+        let app=objc2_app_kit::NSApplication::sharedApplication(main);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
     }
+}
+
+#[test]
+fn menu_bar_icon_has_valid_rgba_dimensions(){
+    assert!(status_icon().is_ok());
 }

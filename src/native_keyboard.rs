@@ -10,6 +10,7 @@ extern "C" {
     fn CGEventSetType(event:*mut c_void,event_type:u32);
     fn CGEventPost(tap_location:u32,event:*mut c_void);
     fn CGEventSourceCreate(state_id:i32)->*mut c_void;
+    fn CGPreflightPostEventAccess()->bool;
     #[cfg(test)]
     fn CGEventGetFlags(event:*const c_void)->u64;
     #[cfg(test)]
@@ -67,22 +68,18 @@ fn flag(key:Key)->u64 {
     }
 }
 pub fn is_modifier(key:Key)->bool {flag(key)!=0}
-fn flags(held:&HashSet<Key>)->u64{held.iter().fold(0u64,|v,&key|v|flag(key))}
+pub(crate) fn flags(held:&HashSet<Key>)->u64{held.iter().fold(0u64,|v,&key|v|flag(key))}
+// Ordinary input is delivered to the current login session. Keep the HID
+// tap reserved for system-level shortcuts that require it (e.g. Spaces).
+const SESSION_TAP:u32=1;
+pub fn can_post()->bool { unsafe {CGPreflightPostEventAccess()} }
+
 fn post(key:Key,down:bool,mask:u64)->Result<(),String>{
-    if matches!(key,Key::Function|Key::Unknown(_)){return Ok(());}
-    let code=match keycode(key) {
-        Some(v)=>v,
-        None=>return Ok(()), // unsupported hardware key, never emit Fn
-    };
-    let event=unsafe{CGEventCreateKeyboardEvent(std::ptr::null(),code,down)};
-    if event.is_null(){return Err(format!("CGEventCreateKeyboardEvent failed for {key:?}"));}
+    if keycode(key).is_none() {return Err("Unsupported remote keyboard key".into());}
+    if !can_post() {return Err("macOS 未允许 kvm 发送键盘事件，请检查辅助功能权限".into());}
+    let event=make_key_event(std::ptr::null(),key,down,mask)?;
     unsafe {
-        if is_modifier(key) {
-            // Modifiers must be FlagsChanged, not ordinary KeyDown/KeyUp.
-            CGEventSetType(event,12);
-        }
-        CGEventSetFlags(event,mask);
-        CGEventPost(0,event);
+        CGEventPost(SESSION_TAP,event);
         CFRelease(event);
     }
     Ok(())
@@ -107,19 +104,29 @@ pub fn shortcut(key:Key)->Result<(),String>{
 const SYSTEM_CTRL:u64=1<<18;
 const SYSTEM_FN:u64=1<<23;
 
-fn make_system_key_event(
+fn make_key_event(
     source:*const c_void,key:Key,down:bool,mask:u64
 )->Result<*mut c_void,String>{
-    let code=keycode(key).ok_or_else(||format!("Unsupported system key: {key:?}"))?;
+    let code=keycode(key).ok_or_else(||"Unsupported keyboard key".to_owned())?;
     let event=unsafe{CGEventCreateKeyboardEvent(source,code,down)};
-    if event.is_null(){return Err(format!("Cannot construct HID system key event for {key:?}"));}
+    if event.is_null(){return Err("Cannot construct keyboard event".to_owned());}
     unsafe {
         if is_modifier(key){CGEventSetType(event,12);}
         CGEventSetFlags(event,mask);
     }
     Ok(event)
 }
-pub fn system_control_arrow(key:Key)->Result<(),String>{
+fn control_arrow_steps(key:Key,ctrl_down:bool)->impl Iterator<Item=(Key,bool,u64)>{
+    let steps=[
+        (Key::ControlLeft,true,SYSTEM_CTRL),
+        (key,true,SYSTEM_CTRL|SYSTEM_FN),
+        (key,false,SYSTEM_CTRL|SYSTEM_FN),
+        (Key::ControlLeft,false,0),
+    ];
+    // A second Control-up would cancel an already held left or right Control.
+    steps.into_iter().filter(move |(k,_,_)|!ctrl_down || *k!=Key::ControlLeft)
+}
+pub fn system_control_arrow(key:Key,ctrl_down:bool)->Result<(),String>{
     if !matches!(key,Key::LeftArrow|Key::RightArrow|Key::UpArrow|Key::DownArrow){
         return Err(format!("Not a macOS Control+Arrow shortcut: {key:?}"));
     }
@@ -130,17 +137,11 @@ pub fn system_control_arrow(key:Key)->Result<(),String>{
     // The same sequence from a session-level source can be ignored by Dock.
     let source=unsafe{CGEventSourceCreate(1)};
     if source.is_null(){return Err("Cannot create HID keyboard event source".into());}
-    let steps=[
-        (Key::ControlLeft,true,SYSTEM_CTRL),
-        (key,true,SYSTEM_CTRL|SYSTEM_FN),
-        (key,false,SYSTEM_CTRL|SYSTEM_FN),
-        (Key::ControlLeft,false,0),
-    ];
     // Build the entire sequence before posting anything. If Quartz cannot
     // allocate an event, never leave a synthetic Control modifier held.
     let mut events=Vec::with_capacity(4);
-    for (key,down,mask) in steps {
-        match make_system_key_event(source,key,down,mask){
+    for (key,down,mask) in control_arrow_steps(key,ctrl_down) {
+        match make_key_event(source,key,down,mask){
             Ok(event)=>events.push(event),
             Err(e)=>{
                 for event in events {unsafe{CFRelease(event);}}
@@ -156,12 +157,12 @@ pub fn system_control_arrow(key:Key)->Result<(),String>{
 /// Local replay goes to the session tap, downstream of our HID grab. Use
 /// explicit Command flags on V so we never release a physically held Command.
 pub fn paste()->Result<(),String>{
-    let down=make_system_key_event(std::ptr::null(),Key::KeyV,true,1<<20)?;
-    let up=make_system_key_event(std::ptr::null(),Key::KeyV,false,1<<20);
+    let down=make_key_event(std::ptr::null(),Key::KeyV,true,1<<20)?;
+    let up=make_key_event(std::ptr::null(),Key::KeyV,false,1<<20);
     unsafe {
         if let Ok(up)=up {
-            CGEventPost(1,down);
-            CGEventPost(1,up);
+            CGEventPost(SESSION_TAP,down);
+            CGEventPost(SESSION_TAP,up);
             CFRelease(up);
         }
         CFRelease(down);
@@ -171,6 +172,35 @@ pub fn paste()->Result<(),String>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_typing_reaches_quartz_with_balanced_keys(){
+        use crate::wire::Wire;
+        use rdev::EventType;
+        let mut held=HashSet::new();
+        for (key,down,code,kind,mask) in [
+            (Key::KeyA,true,0,10,0),(Key::KeyA,false,0,11,0),
+            (Key::MetaLeft,true,55,12,1<<20),(Key::KeyV,true,9,10,1<<20),
+            (Key::KeyV,false,9,11,1<<20),(Key::MetaLeft,false,55,12,0),
+            (Key::KeyB,true,11,10,0),(Key::KeyB,false,11,11,0)
+        ] {
+            let input=if down {EventType::KeyPress(key)}else{EventType::KeyRelease(key)};
+            let bytes=rmp_serde::to_vec(&Wire::Input(input)).unwrap();
+            let (received,pressed)=match rmp_serde::from_slice::<Wire>(&bytes).unwrap(){
+                Wire::Input(EventType::KeyPress(k))=>(k,true),
+                Wire::Input(EventType::KeyRelease(k))=>(k,false),
+                _=>panic!(),
+            };
+            if pressed {held.insert(received);}else{assert!(held.remove(&received));}
+            let event=make_key_event(std::ptr::null(),received,pressed,flags(&held)).unwrap();
+            unsafe {
+                assert_eq!(CGEventGetType(event),kind);
+                assert_eq!(CGEventGetFlags(event),mask);
+                assert_eq!(CGEventGetIntegerValueField(event,9),code);
+                CFRelease(event);
+            }
+        }
+        assert!(held.is_empty());
+    }
     #[test]
     fn standard_shortcuts_are_physical_and_keep_flags(){
         assert_eq!(keycode(Key::KeyC),Some(8));
@@ -186,6 +216,15 @@ mod tests {
         assert_eq!(keycode(Key::RightArrow),Some(0x7C));
     }
     #[test]
+    fn control_arrow_keeps_held_control_and_balances_standalone_replay(){
+        for key in [Key::LeftArrow,Key::RightArrow,Key::UpArrow,Key::DownArrow]{
+            let pair=[(key,true,SYSTEM_CTRL|SYSTEM_FN),(key,false,SYSTEM_CTRL|SYSTEM_FN)];
+            assert_eq!(control_arrow_steps(key,true).collect::<Vec<_>>(),pair);
+            assert_eq!(control_arrow_steps(key,false).collect::<Vec<_>>(),[
+                (Key::ControlLeft,true,SYSTEM_CTRL),pair[0],pair[1],(Key::ControlLeft,false,0)]);
+        }
+    }
+    #[test]
     fn system_spaces_key_events_use_hid_flags(){
         let source=unsafe{CGEventSourceCreate(1)};
         assert!(!source.is_null());
@@ -196,7 +235,7 @@ mod tests {
             (Key::LeftArrow,false,SYSTEM_CTRL|SYSTEM_FN,11),
             (Key::ControlLeft,false,0,12),
         ] {
-            let event=make_system_key_event(source,key,down,mask).unwrap();
+            let event=make_key_event(source,key,down,mask).unwrap();
             assert_eq!(unsafe{CGEventGetFlags(event)},mask);
             assert_eq!(unsafe{CGEventGetType(event)},event_type);
             assert_eq!(unsafe{CGEventGetIntegerValueField(event,9)},keycode(key).unwrap() as i64);

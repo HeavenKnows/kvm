@@ -20,10 +20,14 @@ fn clipboard_allowed(enabled:bool,ready:bool,active:bool,expected_active:bool)->
 }
 
 mod clipboard_sync;
+#[cfg(target_os="macos")]
+pub(crate) mod spaces;
 use clipboard_sync::{ClipboardLink,ClipboardState};
 
 #[derive(Default)]
+#[cfg(any(windows,test))]
 struct WheelScale {x:f32,y:f32}
+#[cfg(any(windows,test))]
 impl WheelScale {
     fn scale(&mut self,raw_x:i32,raw_y:i32,gain:f32)->(i32,i32) {
         let gain=if gain.is_finite(){gain.clamp(0.1,16.0)}else{3.0};
@@ -61,6 +65,29 @@ fn next_refused_reconnect_count(current:u32,session_was_ready:bool,connection_re
     else { current.saturating_add(1) }
 }
 
+// After EnterAck, a controller can start typing without moving the mouse.
+// Only return automatically if the new screen has received no user input.
+#[derive(Default)]
+struct EntryGuard(Option<Instant>);
+impl EntryGuard {
+    fn begin(&mut self,now:Instant){self.0=Some(now);}
+    fn observe(&mut self,msg:&Wire){
+        if self.0.is_none(){return;}
+        match msg {
+            Wire::MoveBy{dx,dy}|Wire::Scroll{dx,dy} if *dx!=0 || *dy!=0 => self.0=None,
+            Wire::Input(_)|Wire::Shortcut(_)|Wire::ClipboardBegin{..}|Wire::Back => self.0=None,
+            _=>{}
+        }
+    }
+    fn expired(&mut self,now:Instant)->bool{
+        if self.0.is_some_and(|t|now.saturating_duration_since(t)>Duration::from_secs(3)){
+            self.0=None;
+            return true;
+        }
+        false
+    }
+}
+
 fn heartbeat_timed_out(last_response:Instant,now:Instant)->bool{
     now.saturating_duration_since(last_response)>=HEARTBEAT_TIMEOUT
 }
@@ -96,10 +123,14 @@ pub struct Shared {
     pub motion_gain:AtomicU32,
     motion_fraction:Mutex<MotionScale>,
     pub scroll_gain:AtomicU32,
+    #[cfg(any(windows,test))]
     scroll_fraction:Mutex<WheelScale>,
     pub wheel_packets:AtomicU64,
     pub side_button_packets:AtomicU64,
     /// Diagnostics only; no keystrokes or private typed content retained.
+    pub keyboard_sent:AtomicU64,
+    pub keyboard_received:AtomicU64,
+    pub keyboard_failed:AtomicU64,
     pub shortcuts_matched:AtomicU64,
     pub shortcuts_injected:AtomicU64,
     pub shortcuts_failed:AtomicU64,
@@ -114,6 +145,7 @@ pub struct Shared {
     // Latched for each client_session(), even if a heartbeat failure clears
     // ready before its owning thread sees the failure.
     session_ever_ready:AtomicBool,
+    session_id:AtomicU64,
     stop_requested:AtomicBool,
     network_changed:AtomicBool,
     socket:Mutex<Option<TcpStream>>,
@@ -154,15 +186,18 @@ impl Shared {
             motion_gain:AtomicU32::new(s.mouse_speed.to_bits()),
             motion_fraction:Mutex::new(MotionScale::default()),
             scroll_gain:AtomicU32::new(s.scroll_speed.to_bits()),
+            #[cfg(any(windows,test))]
             scroll_fraction:Mutex::new(WheelScale::default()),
             wheel_packets:AtomicU64::new(0),side_button_packets:AtomicU64::new(0),
+            keyboard_sent:AtomicU64::new(0),keyboard_received:AtomicU64::new(0),
+            keyboard_failed:AtomicU64::new(0),
             shortcuts_matched:AtomicU64::new(0),
             shortcuts_injected:AtomicU64::new(0),
             shortcuts_failed:AtomicU64::new(0),
             rtt_ms:AtomicU64::new(u64::MAX),rtt_peak_ms:AtomicU64::new(0),
             clock:Instant::now(),
             ready:AtomicBool::new(false),started:AtomicBool::new(false),
-            session_ever_ready:AtomicBool::new(false),
+            session_ever_ready:AtomicBool::new(false),session_id:AtomicU64::new(0),
             last_hook_mouse_ms:AtomicU64::new(0),
             capture_started:AtomicBool::new(false),
             stop_requested:AtomicBool::new(false),
@@ -188,19 +223,16 @@ impl Shared {
     pub fn local_displays(&self)->Vec<Display>{
         self.local_desktop.lock().unwrap().displays.clone()
     }
-    pub fn virtual_origin(&self)->(i32,i32){
-        let d=self.local_desktop.lock().unwrap();
-        (d.origin_x,d.origin_y)
-    }
     /// A receiver can refresh while listening but without an active TCP
     /// session; otherwise it would require restarting the whole app.
     /// Never change geometry during an established or authenticating peer
     /// session: the wire Hello and cursor mapping must stay consistent.
     pub fn update_local_desktop(&self,desktop:display::Desktop)->bool{
-        if self.ready.load(Ordering::SeqCst) ||
-           self.active.load(Ordering::SeqCst) ||
-           self.socket.lock().unwrap().is_some(){return false;}
+        let socket=self.socket.lock().unwrap();
+        if self.ready.load(Ordering::SeqCst) || self.active.load(Ordering::SeqCst)
+            || socket.is_some() || desktop.displays.is_empty(){return false;}
         let (w,h)=(desktop.screen().w,desktop.screen().h);
+        native_cursor::set_global_origin(desktop.origin_x,desktop.origin_y);
         *self.local_desktop.lock().unwrap()=desktop;
         *self.entry_local.lock().unwrap()=(w/2,h/2);
         true
@@ -223,31 +255,33 @@ impl Shared {
     fn transport_reason(fault:&Arc<Mutex<Option<String>>>) -> String {
         fault.lock().unwrap().clone().unwrap_or_else(||"peer closed the connection".into())
     }
+    // Native listeners outlive a connection and may still run after a role switch.
+    fn forwarding_input(&self)->bool {
+        self.ready.load(Ordering::Relaxed) && !self.is_receiver.load(Ordering::Relaxed)
+            && self.active.load(Ordering::Relaxed)
+    }
     /// Called by native Windows Raw Input / macOS CGEventTap callbacks.
     /// Synthetic pointer warps no longer contribute to movement; native physical
     /// deltas continue arriving even when the OS pointer is at a screen boundary.
     pub fn add_native_motion(&self,dx:i32,dy:i32) {
-        if !self.ready.load(Ordering::Relaxed) ||
-           !self.active.load(Ordering::Relaxed) { return; }
+        if !self.forwarding_input() { return; }
         self.native_motion_packets.fetch_add(1,Ordering::Relaxed);
         let gain=f32::from_bits(self.motion_gain.load(Ordering::Relaxed));
         let (dx,dy)=self.motion_fraction.lock().unwrap().scale(dx,dy,gain);
         self.pending_dx.fetch_add(dx,Ordering::Relaxed);
         self.pending_dy.fetch_add(dy,Ordering::Relaxed);
     }
-    #[cfg(target_os="windows")]
+    #[cfg(any(windows,test))]
     pub fn add_native_wheel(&self,raw_x:i32,raw_y:i32){
-        if !self.ready.load(Ordering::Relaxed) ||
-           !self.active.load(Ordering::Relaxed){return;}
+        if !self.forwarding_input(){return;}
         self.wheel_packets.fetch_add(1,Ordering::Relaxed);
         let gain=f32::from_bits(self.scroll_gain.load(Ordering::Relaxed));
         let (dx,dy)=self.scroll_fraction.lock().unwrap().scale(raw_x,raw_y,gain);
         if dx!=0||dy!=0 {self.send(Wire::Scroll{dx,dy});}
     }
-    #[cfg(target_os="windows")]
+    #[cfg(any(windows,test))]
     pub fn add_native_button(&self,button:rdev::Button,pressed:bool){
-        if !self.ready.load(Ordering::Relaxed) ||
-           !self.active.load(Ordering::Relaxed) {return;}
+        if !self.forwarding_input() {return;}
         if matches!(button,rdev::Button::Unknown(3)|rdev::Button::Unknown(4)){
             self.side_button_packets.fetch_add(1,Ordering::Relaxed);
         }
@@ -274,10 +308,12 @@ impl Shared {
     }
     pub fn set_scroll_speed(&self,gain:f32){
         self.scroll_gain.store(gain.clamp(0.1,16.0).to_bits(),Ordering::Relaxed);
-        *self.scroll_fraction.lock().unwrap()=WheelScale::default();
+        #[cfg(any(windows,test))]
+        {*self.scroll_fraction.lock().unwrap()=WheelScale::default();}
     }
     pub fn native_motion_stopped(&self,error:String){
         self.native_started.store(false,Ordering::SeqCst);
+        if self.is_receiver.load(Ordering::SeqCst){return;}
         self.shutdown_peer();
         self.fatal(UiStatus::InputHookFailed(error));
     }
@@ -294,8 +330,7 @@ impl Shared {
         };
         if !lost{return false;}
         self.network_changed.store(true,Ordering::SeqCst);
-        if self.active.load(Ordering::SeqCst)
-            && !self.is_receiver.load(Ordering::SeqCst){
+        if self.set_active(false) && !self.is_receiver.load(Ordering::SeqCst){
             self.return_cursor();
         }
         self.shutdown_peer();
@@ -312,10 +347,21 @@ impl Shared {
         *self.pending_enter_since.lock().unwrap()=None;
         self.ready.store(false,Ordering::SeqCst);
         self.clipboard.lock().unwrap().disconnect();
+        self.last_hook_mouse_ms.store(0,Ordering::Relaxed);
         self.rtt_ms.store(u64::MAX,Ordering::Relaxed);
         self.rtt_peak_ms.store(0,Ordering::Relaxed);
         if let Some(sock)=self.socket.lock().unwrap().take(){
             let _=sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    // The tray has one disconnect action for both roles. Only a receiver
+    // keeps listening. A controller must also stop pending reconnects.
+    #[cfg(any(target_os="macos",test))]
+    pub fn disconnect_session(&self){
+        if self.is_receiver.load(Ordering::SeqCst){
+            self.disconnect_peer();
+        }else{
+            self.stop();
         }
     }
     /// User-initiated disconnect; receiver keeps listening for the next client.
@@ -332,36 +378,58 @@ impl Shared {
         self.disconnect_peer();
     }
     fn flush_motion(&self){
-        let dx=self.pending_dx.swap(0,Ordering::Relaxed);
-        let dy=self.pending_dy.swap(0,Ordering::Relaxed);
-        if dx==0 && dy==0 {return;}
-        if let Some(tx)=self.out.lock().unwrap().as_ref(){
-            if tx.try_send(Wire::MoveBy{dx,dy}).is_err(){
-                self.set_active(false);
-                self.info(UiStatus::MotionOverflow);
-            }
-        }
+        self.enqueue(None);
     }
     fn send(&self,msg:Wire){
-        // Preserve mouse->click / mouse->key order; coalesce motion between 2ms ticks.
-        self.flush_motion();
-        if let Some(tx)=self.out.lock().unwrap().as_ref(){
-            if tx.try_send(msg).is_err(){
-                self.set_active(false);
-                self.info(UiStatus::QueueOverflow);
-            }
+        self.enqueue(Some(msg));
+    }
+    fn enqueue(&self,msg:Option<Wire>){
+        // Drain both axes and enqueue the following click/key under the same
+        // lock so the periodic motion flush cannot overtake a button event.
+        let out=self.out.lock().unwrap();
+        let Some(tx)=out.as_ref() else{return;};
+        let dx=self.pending_dx.swap(0,Ordering::Relaxed);
+        let dy=self.pending_dy.swap(0,Ordering::Relaxed);
+        let error=if (dx!=0 || dy!=0) && tx.try_send(Wire::MoveBy{dx,dy}).is_err(){
+            UiStatus::MotionOverflow
+        }else if msg.is_some_and(|msg|tx.try_send(msg).is_err()){
+            UiStatus::QueueOverflow
+        }else{return;};
+        drop(out);
+        // Back cannot be queued reliably either. EOF makes the peer release
+        // all held keys/buttons even when the dropped packet was a key-up.
+        self.shutdown_peer();
+        self.info(error);
+    }
+    fn return_point(&self)->(i32,i32){
+        use model::Side;
+        let (x,y)=*self.entry_local.lock().unwrap();
+        let desktop=self.local_desktop();
+        let Some(d)=desktop.displays.iter().find(|d|d.contains(x,y)) else{
+            return model::closest_on_displays(&desktop.displays,x,y);
+        };
+        match self.layout.lock().unwrap().side {
+            Side::Right=>(d.x+d.w-75,y),
+            Side::Left=>(d.x+75,y),
+            Side::Top=>(x,d.y+75),
+            Side::Bottom=>(x,d.y+d.h-75),
         }
     }
     fn return_cursor(&self){
-        let (mut x,mut y)=*self.entry_local.lock().unwrap();
-        match self.layout.lock().unwrap().side {
-            crate::model::Side::Right=>x=self.local_screen().w-75,
-            crate::model::Side::Left=>x=75,
-            crate::model::Side::Top=>y=75,
-            crate::model::Side::Bottom=>y=self.local_screen().h-75,
+        let (x,y)=self.return_point();
+        if let Err(e)=native_cursor::move_to(x,y){self.info(UiStatus::InputHookFailed(e));}
+    }
+    fn session_ready(&self){
+        // Preserve the last counters for troubleshooting until the next session.
+        for counter in [&self.native_motion_packets,&self.mouse_down_captured,
+            &self.mouse_up_captured,&self.mouse_down_received,&self.mouse_up_received,
+            &self.mouse_injection_failures,&self.wheel_packets,&self.side_button_packets,
+            &self.keyboard_sent,&self.keyboard_received,&self.keyboard_failed,
+            &self.shortcuts_matched,&self.shortcuts_injected,&self.shortcuts_failed] {
+            counter.store(0,Ordering::Relaxed);
         }
-        let (ox,oy)=self.virtual_origin();
-        simulate(EventType::MouseMove{x:(x+ox) as f64,y:(y+oy) as f64});
+        self.session_id.fetch_add(1,Ordering::SeqCst);
+        self.ready.store(true,Ordering::SeqCst);
     }
     fn close(&self){
         self.set_active(false);
@@ -371,16 +439,19 @@ impl Shared {
         self.pending_dx.store(0,Ordering::Relaxed);
         self.pending_dy.store(0,Ordering::Relaxed);
         *self.motion_fraction.lock().unwrap()=MotionScale::default();
-        *self.scroll_fraction.lock().unwrap()=WheelScale::default();
+        #[cfg(any(windows,test))]
+        {*self.scroll_fraction.lock().unwrap()=WheelScale::default();}
     }
 }
-fn simulate(event:EventType){let _=rdev::simulate(&event);}
 fn inject_key(key:Key,down:bool,held:&HashSet<Key>)->Result<(),String>{
     #[cfg(target_os="macos")]
-    {return crate::native_keyboard::inject(key,down,held);}
+    {crate::native_keyboard::inject(key,down,held)}
     #[cfg(not(target_os="macos"))]
     {
         let _=held;
+        // rdev 0.5 has no Windows virtual keys for the right Win or keypad Enter.
+        #[cfg(windows)]
+        let key=match key {Key::MetaRight=>Key::Unknown(0x5c),Key::KpReturn=>Key::Return,other=>other};
         let event=if down{EventType::KeyPress(key)}else{EventType::KeyRelease(key)};
         rdev::simulate(&event).map_err(|e|format!("Keyboard injection failed: {e:?}"))
     }
@@ -390,10 +461,12 @@ fn inject_key(key:Key,down:bool,held:&HashSet<Key>)->Result<(),String>{
 /// combination, then restore modifiers so the next physical key-up balances.
 fn perform_shortcut(chord:input::Chord,held:&HashSet<Key>)->Result<(),String>{
     let mut pressed=held.clone();
-    let mut restore=held.iter().copied().filter(|k|
-        matches!(k,Key::ControlLeft|Key::ControlRight|
-            Key::ShiftLeft|Key::ShiftRight|Key::Alt|Key::AltGr|
-            Key::MetaLeft|Key::MetaRight)).collect::<Vec<_>>();
+    #[cfg(target_os="macos")]
+    let keep_ctrl=chord.is_mac_system_control_arrow();
+    #[cfg(not(target_os="macos"))]
+    let keep_ctrl=false;
+    let mut restore=held.iter().copied().filter(|&k|input::is_modifier(k)
+        && !(keep_ctrl && matches!(k,Key::ControlLeft|Key::ControlRight))).collect::<Vec<_>>();
     restore.sort_by_key(|k|format!("{k:?}"));
     let mut first_error=None;
     fn capture(result:Result<(),String>,error:&mut Option<String>){
@@ -407,24 +480,13 @@ fn perform_shortcut(chord:input::Chord,held:&HashSet<Key>)->Result<(),String>{
     // with the ordinary session keyboard source works for apps but Dock
     // frequently ignores it; use the HID-state source only for this
     // explicit target, without adding an invisible remapping rule.
-    #[cfg(target_os="macos")]
-    if chord.is_mac_system_control_arrow(){
-        capture(crate::native_keyboard::system_control_arrow(chord.key),&mut first_error);
+    if keep_ctrl{
+        #[cfg(target_os="macos")]
+        {
+            let ctrl_down=pressed.iter().any(|k|matches!(k,Key::ControlLeft|Key::ControlRight));
+            capture(crate::native_keyboard::system_control_arrow(chord.key,ctrl_down),&mut first_error);
+        }
     }else{
-        let target_mods=chord.modifier_keys();
-        for &modifier in &target_mods {
-            pressed.insert(modifier);
-            capture(inject_key(modifier,true,&pressed),&mut first_error);
-        }
-        capture(inject_key(chord.key,true,&pressed),&mut first_error);
-        capture(inject_key(chord.key,false,&pressed),&mut first_error);
-        for &modifier in target_mods.iter().rev(){
-            pressed.remove(&modifier);
-            capture(inject_key(modifier,false,&pressed),&mut first_error);
-        }
-    }
-    #[cfg(not(target_os="macos"))]
-    {
         let target_mods=chord.modifier_keys();
         for &modifier in &target_mods {
             pressed.insert(modifier);
@@ -443,11 +505,29 @@ fn perform_shortcut(chord:input::Chord,held:&HashSet<Key>)->Result<(),String>{
     }
     match first_error{Some(e)=>Err(e),None=>Ok(())}
 }
+fn run_shortcut(shared:&Shared,chord:input::Chord,pressed:&Mutex<HashSet<Key>>){
+    shared.shortcuts_injected.fetch_add(1,Ordering::Relaxed);
+    if let Err(e)=perform_shortcut(chord,&pressed.lock().unwrap()){
+        shared.shortcuts_failed.fetch_add(1,Ordering::Relaxed);
+        shared.info(UiStatus::KeyboardFailed(e));
+    }
+}
 fn release_keys(held:&mut HashSet<Key>){
     // Drop modifiers one-by-one with updated flags; never leave Command stuck.
     for key in held.iter().copied().collect::<Vec<_>>(){
         held.remove(&key);
         let _=inject_key(key,false,held);
+    }
+}
+fn release_remote_input(shared:&Shared,keys:&Mutex<HashSet<Key>>,
+    buttons:&mut HashSet<rdev::Button>,mouse:(i32,i32)){
+    let mut held=keys.lock().unwrap();
+    release_keys(&mut held);
+    for b in buttons.drain(){
+        if let Err(e)=native_cursor::button_event(b,false,mouse.0,mouse.1,&held){
+            shared.mouse_injection_failures.fetch_add(1,Ordering::Relaxed);
+            shared.info(UiStatus::InputHookFailed(e));
+        }
     }
 }
 fn paste_hotkey()->Result<(),String>{
@@ -478,6 +558,8 @@ fn paste_hotkey()->Result<(),String>{
 // handled at a time, preserving the existing single-controller design.
 pub fn start_server(shared:Arc<Shared>, s:Settings){
     if shared.started.swap(true,Ordering::SeqCst){return;}
+    #[cfg(target_os="macos")]
+    crate::launch_mark(if crate::native_keyboard::can_post(){"keyboard-post-access-granted"}else{"keyboard-post-access-denied"});
     shared.is_receiver.store(true,Ordering::SeqCst);
     shared.stop_requested.store(false,Ordering::SeqCst);
     shared.network_changed.store(false,Ordering::SeqCst);
@@ -540,48 +622,56 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
             }
             *shared.out.lock().unwrap()=Some(tx.clone());
             shared.info(UiStatus::ConnectedPeer(peer.to_string()));
-            shared.send(Wire::Hello{os:Platform::local(),screen:shared.local_screen(),displays:shared.local_displays().clone()});
             let receiver_displays=shared.local_displays();
-            let mut mouse=(shared.local_screen().w/2,shared.local_screen().h/2);
+            let screen=model::desktop_size(&receiver_displays);
+            shared.send(Wire::Hello{os:Platform::local(),screen,displays:receiver_displays.clone()});
+            let mut mouse=(screen.w/2,screen.h/2);
             let pressed=Arc::new(Mutex::new(HashSet::<Key>::new()));
             let mut buttons=HashSet::<rdev::Button>::new();
             let mut return_display=receiver_displays[0];
+            let mut layout=Layout::default();
             let mut clipboard_link=ClipboardLink::start(&shared,tx,Some(pressed.clone()));
-            shared.ready.store(true,Ordering::SeqCst);
+            shared.session_ready();
             let mut buffered=None::<Wire>;
             let mut armed_return=false;
             let mut first_motion_seen=false;
-            let mut entered_at=None::<std::time::Instant>;
+            #[cfg(target_os="macos")]
+            let mut spaces=spaces::Switches::default();
+            let mut entry_guard=EntryGuard::default();
             // Controllers already emit Ping once per second, including
             // beta.19 and earlier. Monitor inbound messages rather than
             // adding new receiver-initiated Pings (old clients ignore them).
             let mut last_received=Instant::now();
             loop {
-                if shared.stop_requested.load(Ordering::SeqCst){break;}
+                if shared.stop_requested.load(Ordering::SeqCst) || !shared.ready.load(Ordering::SeqCst){break;}
                 if heartbeat_timed_out(last_received,Instant::now()){
                     shared.info(UiStatus::HeartbeatTimedOut);
                     shared.shutdown_peer();
                     break;
                 }
+                if shared.active.load(Ordering::Relaxed) && entry_guard.expired(Instant::now()){
+                    shared.set_active(false);
+                    shared.send(Wire::Back);
+                    release_remote_input(&shared,&pressed,&mut buttons,mouse);
+                    shared.info(UiStatus::NoInputAfterEntry);
+                }
+                #[cfg(target_os="macos")]
+                if shared.active.load(Ordering::Relaxed) {
+                    if let Some(chord)=spaces.take_ready() {
+                        run_shortcut(&shared,chord,&pressed);
+                    }
+                } else {
+                    spaces.clear();
+                }
                 let msg=match buffered.take(){
                     Some(msg)=>msg,
                     None=>match rx.recv_timeout(Duration::from_millis(80)){
                     Ok(msg)=>msg,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{
-                        // Fail open: never strand the controller on its screen
-                        // boundary if the receiver does not get MoveBy messages.
-                        if shared.active.load(Ordering::Relaxed) && !first_motion_seen
-                            && entered_at.is_some_and(|t|t.elapsed()>Duration::from_secs(3)){
-                            shared.set_active(false);
-                            shared.send(Wire::Back);
-                            shared.info(UiStatus::MouseNoMovement);
-                            entered_at=None;
-                        }
-                        continue;
-                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>break,
                     }
                 };
+                if !shared.ready.load(Ordering::SeqCst){break;}
                 last_received=Instant::now();
                 // Merge only consecutive motion frames. A key/button/clipboard
                 // frame is an ordering barrier, so drags keep their semantics.
@@ -598,16 +688,20 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                     }
                     Wire::MoveBy{dx,dy}
                 }else{msg};
+                entry_guard.observe(&msg);
+                #[cfg(target_os="macos")]
+                if spaces.defer(&msg) {continue;}
                 match msg {
                     Wire::Enter{x,y,side,remote_display}=>{
-                        let mut l=*shared.layout.lock().unwrap();l.side=side;
-                        *shared.layout.lock().unwrap()=l;
-                        return_display=receiver_displays.get(remote_display)
-                            .copied().unwrap_or(receiver_displays[0]);
-                        if !return_display.contains(x,y) {
+                        release_remote_input(&shared,&pressed,&mut buttons,mouse);
+                        shared.set_active(false);
+                        let Some(&display)=receiver_displays.get(remote_display)
+                            .filter(|d|d.contains(x,y)) else {
                             shared.send(Wire::EnterAck{accepted:false});
                             continue;
-                        }
+                        };
+                        return_display=display;
+                        layout.side=side;
                         mouse=return_display.closest(x,y);
                         // CGWarpMouseCursorPosition moves the *visible* macOS
                         // cursor. Its coordinates must be in logical points.
@@ -616,7 +710,7 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                                 shared.set_active(true);
                                 armed_return=false;
                                 first_motion_seen=false;
-                                entered_at=Some(std::time::Instant::now());
+                                entry_guard.begin(Instant::now());
                                 shared.info(UiStatus::RemoteCursorPlaced);
                                 shared.send(Wire::EnterAck{accepted:true});
                             }
@@ -629,20 +723,12 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                     }
                     Wire::Back=>{
                         shared.set_active(false);
-                        entered_at=None;
-                        release_keys(&mut pressed.lock().unwrap());
-                        for b in buttons.drain(){
-                            if let Err(e)=native_cursor::button_event(b,false,mouse.0,mouse.1){
-                                shared.mouse_injection_failures.fetch_add(1,Ordering::Relaxed);
-                                shared.info(UiStatus::InputHookFailed(e));
-                            }
-                        }
+                        release_remote_input(&shared,&pressed,&mut buttons,mouse);
                     }
                     Wire::MoveBy{dx,dy} if shared.active.load(Ordering::Relaxed)=>{
                         if dx==0 && dy==0{continue;}
                         if !first_motion_seen {shared.info(UiStatus::RemoteMouseMoving);}
                         first_motion_seen=true;
-                        entered_at=None;
                         let candidate=(mouse.0.saturating_add(dx),mouse.1.saturating_add(dy));
                         mouse=model::closest_on_displays(&receiver_displays,candidate.0,candidate.1);
                         // A pressed mouse button requires Cocoa dragged events.
@@ -656,10 +742,11 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                             Some(rdev::Button::Middle)
                         }else{None};
                         let moved=if let Some(button)=held{
-                            native_cursor::drag_to(mouse.0,mouse.1,button)
+                            native_cursor::drag_to(mouse.0,mouse.1,button,&pressed.lock().unwrap())
                         }else{native_cursor::move_and_notify(mouse.0,mouse.1)};
                         if let Err(e)=moved{
                             shared.set_active(false);
+                            release_remote_input(&shared,&pressed,&mut buttons,mouse);
                             shared.info(UiStatus::InputHookFailed(e));
                             shared.send(Wire::Back);
                             continue;
@@ -667,7 +754,6 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                         // Safe edge-return: derived from the *network cursor
                         // model*, never the injected event observer. Require
                         // moving inward first so entry at x=3 cannot return.
-                        let layout=*shared.layout.lock().unwrap();
                         if !buttons.is_empty(){continue;} // Never return during a drag.
                         let relative=(mouse.0-return_display.x,mouse.1-return_display.y);
                         let size=return_display.screen();
@@ -679,21 +765,11 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                             shared.set_active(false);
                             shared.send(Wire::Back);
                             shared.info(UiStatus::Returned);
-                            release_keys(&mut pressed.lock().unwrap());
-                            for b in buttons.drain(){
-                            if let Err(e)=native_cursor::button_event(b,false,mouse.0,mouse.1){
-                                shared.mouse_injection_failures.fetch_add(1,Ordering::Relaxed);
-                                shared.info(UiStatus::InputHookFailed(e));
-                            }
-                        }
+                            release_remote_input(&shared,&pressed,&mut buttons,mouse);
                         }
                     }
                     Wire::Shortcut(chord) if shared.active.load(Ordering::Relaxed)=>{
-                        shared.shortcuts_injected.fetch_add(1,Ordering::Relaxed);
-                        if let Err(e)=perform_shortcut(chord,&pressed.lock().unwrap()){
-                            shared.shortcuts_failed.fetch_add(1,Ordering::Relaxed);
-                            shared.info(UiStatus::InputHookFailed(e));
-                        }
+                        run_shortcut(&shared,chord,&pressed);
                     }
                     Wire::Scroll{dx,dy} if shared.active.load(Ordering::Relaxed)=>{
                         if let Err(e)=native_cursor::scroll(dx,dy){
@@ -720,7 +796,7 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                                         continue;
                                     }
                                 }
-                                match native_cursor::button_event(b,true,mouse.0,mouse.1){
+                                match native_cursor::button_event(b,true,mouse.0,mouse.1,&pressed.lock().unwrap()){
                                     Ok(())=>{buttons.insert(b);},
                                     Err(e)=>{
                                         shared.mouse_injection_failures.fetch_add(1,Ordering::Relaxed);
@@ -732,7 +808,7 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                                 shared.mouse_up_received.fetch_add(1,Ordering::Relaxed);
                                 // Navigation-mode side buttons didn't post a down.
                                 if !buttons.contains(&b) {continue;}
-                                if let Err(e)=native_cursor::button_event(b,false,mouse.0,mouse.1){
+                                if let Err(e)=native_cursor::button_event(b,false,mouse.0,mouse.1,&pressed.lock().unwrap()){
                                     shared.mouse_injection_failures.fetch_add(1,Ordering::Relaxed);
                                     shared.info(UiStatus::InputHookFailed(e));
                                 }
@@ -740,19 +816,28 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                             }
                             EventType::KeyPress(k)=>{
                                 let mut pressed=pressed.lock().unwrap();
+                                let first=shared.keyboard_received.fetch_add(1,Ordering::Relaxed)==0;
+                                if first {crate::launch_mark("receiver-keyboard-input-received");}
                                 let new=pressed.insert(k);
                                 #[cfg(target_os="macos")]
                                 if !new && crate::native_keyboard::is_modifier(k){continue;}
                                 let _=new;
                                 if let Err(e)=inject_key(k,true,&pressed){
-                                    shared.info(UiStatus::InputHookFailed(e));
+                                    if new {pressed.remove(&k);}
+                                    if shared.keyboard_failed.fetch_add(1,Ordering::Relaxed)==0 {
+                                        crate::launch_mark("receiver-keyboard-post-failed");
+                                    }
+                                    shared.info(UiStatus::KeyboardFailed(e));
+                                } else if first {
+                                    crate::launch_mark("receiver-keyboard-post-submitted");
                                 }
                             }
                             EventType::KeyRelease(k)=>{
                                 let mut pressed=pressed.lock().unwrap();
                                 if pressed.remove(&k){
                                     if let Err(e)=inject_key(k,false,&pressed){
-                                        shared.info(UiStatus::InputHookFailed(e));
+                                        shared.keyboard_failed.fetch_add(1,Ordering::Relaxed);
+                                        shared.info(UiStatus::KeyboardFailed(e));
                                     }
                                 }
                             }
@@ -762,20 +847,16 @@ pub fn start_server(shared:Arc<Shared>, s:Settings){
                                     shared.info(UiStatus::InputHookFailed(e));
                                 }
                             }
-                            other=>simulate(other),
+                            // Absolute controller coordinates belong to the
+                            // other desktop. Only MoveBy drives this cursor.
+                            EventType::MouseMove{..}=>{},
                         }
                     }
                     Wire::Ping(tick)=>shared.send(Wire::Pong(tick)),
                     other=>clipboard_link.handle(&shared,other),
                 }
             }
-            release_keys(&mut pressed.lock().unwrap());
-            for b in buttons {
-                if let Err(e)=native_cursor::button_event(b,false,mouse.0,mouse.1){
-                    shared.mouse_injection_failures.fetch_add(1,Ordering::Relaxed);
-                    shared.info(UiStatus::InputHookFailed(e));
-                }
-            }
+            release_remote_input(&shared,&pressed,&mut buttons,mouse);
             let detail=Shared::transport_reason(&fault);
             shared.close();
             if !shared.stop_requested.load(Ordering::SeqCst) {
@@ -841,11 +922,8 @@ pub fn start_client(shared:Arc<Shared>, s:Settings){
             }
             // Keep recovering from transient transport/Wi-Fi interruptions.
             // This loop is independent of GUI repaint and survives minimized UI.
-            let reason=match result{
-                Err(status)=>status.text(Language::Zh),
-                Ok(())=>"连接已结束".to_string(),
-            };
-            shared.info(UiStatus::Reconnecting(reason));
+            let reason=result.err().unwrap_or(UiStatus::Disconnected);
+            shared.info(UiStatus::Reconnecting(Box::new(reason)));
             for _ in 0..30 {
                 if shared.stop_requested.load(Ordering::SeqCst){break;}
                 std::thread::sleep(Duration::from_millis(100));
@@ -881,7 +959,7 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
     // Never leave the UI permanently in "Connecting" if the receiver never
     // sends its Hello packet. No grab hook is installed before this completes.
     match rx.recv_timeout(Duration::from_secs(5)){
-        Ok(Wire::Hello{os,screen,displays})=>{
+        Ok(Wire::Hello{os,screen,displays}) if model::valid_desktop(screen,&displays)=>{
             *shared.target.lock().unwrap()=os;
             *shared.remote_screen.lock().unwrap()=screen;
             *shared.remote_displays.lock().unwrap()=if displays.is_empty(){
@@ -903,8 +981,9 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
             return Err(UiStatus::InputHookFailed(e));
         }
     }
+    if shared.stop_requested.load(Ordering::SeqCst){return Err(UiStatus::UserDisconnected);}
     let mut clipboard_link=ClipboardLink::start(shared,tx,None);
-    shared.ready.store(true,Ordering::SeqCst);
+    shared.session_ready();
     shared.session_ever_ready.store(true,Ordering::SeqCst);
     shared.info(UiStatus::Ready);
 
@@ -916,10 +995,12 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
     }
 
     let motion_shared=shared.clone();
+    let session_id=shared.session_id.load(Ordering::SeqCst);
     std::thread::spawn(move ||{
         let mut last_probe=Instant::now()-Duration::from_secs(1);
         let mut last_motion=Instant::now();
-        while motion_shared.ready.load(Ordering::Relaxed) {
+        while motion_shared.ready.load(Ordering::SeqCst)
+            && motion_shared.session_id.load(Ordering::SeqCst)==session_id {
             if last_probe.elapsed()>=Duration::from_secs(1){
                 last_probe=Instant::now();
                 motion_shared.send(Wire::Ping(motion_shared.clock.elapsed().as_millis() as u64));
@@ -944,23 +1025,16 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
 
     let mut last_pong=Instant::now();
     loop {
-        if shared.stop_requested.load(Ordering::SeqCst){break;}
+        if shared.stop_requested.load(Ordering::SeqCst) || !shared.ready.load(Ordering::SeqCst){break;}
+        if heartbeat_timed_out(last_pong,Instant::now()){
+            return Err(UiStatus::HeartbeatTimedOut);
+        }
         let msg=match rx.recv_timeout(Duration::from_millis(250)){
             Ok(msg)=>msg,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{
-                if heartbeat_timed_out(last_pong,Instant::now()){
-                    // The user might be on the remote screen: release the
-                    // input grab before warping the pointer home.
-                    if shared.set_active(false){
-                        shared.return_cursor();
-                    }
-                    shared.shutdown_peer();
-                    return Err(UiStatus::HeartbeatTimedOut);
-                }
-                continue;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>break,
+            Err(RecvTimeoutError::Timeout)=>continue,
+            Err(RecvTimeoutError::Disconnected)=>break,
         };
+        if !shared.ready.load(Ordering::SeqCst){break;}
         match msg {
             Wire::Ping(tick)=>shared.send(Wire::Pong(tick)),
             Wire::Pong(tick)=>{
@@ -1001,114 +1075,136 @@ fn client_session(shared:&Arc<Shared>,s:Settings)->Result<(),UiStatus>{
     else {Err(UiStatus::TransportClosed(Shared::transport_reason(&fault)))}
 }
 
-fn capture(shared:Arc<Shared>) {
-    let pressed=Arc::new(Mutex::new(HashSet::<Key>::new()));
-    let suppressed=Arc::new(Mutex::new(HashSet::<Key>::new()));
-    let skip_f12=Arc::new(AtomicBool::new(false));
-    let p=pressed.clone();
-    let ignored=suppressed.clone();
-    let skip_emergency=skip_f12.clone();
-    let me=Platform::local();
-    let hook_shared=shared.clone();
-    if let Err(e)=rdev::grab(move |event| {
-        if !hook_shared.ready.load(Ordering::Relaxed){
-            p.lock().unwrap().clear();
-            ignored.lock().unwrap().clear();
-            skip_emergency.store(false,Ordering::SeqCst);
-            return Some(event);
+#[cfg(any(windows,test))]
+mod windows_input;
+
+#[derive(Default)]
+struct ControllerInput {
+    session_id:u64,
+    held:HashSet<Key>,
+    local_modifiers:HashSet<Key>,
+    suppressed:HashSet<Key>,
+    // An auto-repeat can change from plain input to a mapped shortcut or
+    // vice versa. Every forwarded down still needs its physical release.
+    forwarded:HashSet<Key>,
+    skip_f12:bool,
+}
+impl ControllerInput {
+    // True means KVM owns this event and the controlling OS must not process it.
+    fn route(&mut self,shared:&Shared,me:Platform,et:EventType)->bool{
+        if !shared.ready.load(Ordering::SeqCst) || shared.is_receiver.load(Ordering::Relaxed){
+            *self=Self::default();
+            return false;
         }
-        let et=event.event_type.clone();
+        // The persistent hook may have seen no events while disconnected.
+        let session_id=shared.session_id.load(Ordering::SeqCst);
+        if self.session_id!=session_id {
+            *self=Self{session_id,..Self::default()};
+        }
         if matches!(&et,EventType::MouseMove{..}){
-            hook_shared.last_hook_mouse_ms.store(
-                hook_shared.clock.elapsed().as_millis() as u64 + 1,Ordering::Relaxed);
+            shared.last_hook_mouse_ms.store(
+                shared.clock.elapsed().as_millis() as u64 + 1,Ordering::Relaxed);
         }
-        let remote=hook_shared.active.load(Ordering::Relaxed);
+        let remote=shared.active.load(Ordering::Relaxed);
         match et {
             EventType::KeyPress(k)=>{
-                p.lock().unwrap().insert(k);
-                if k==Key::F12 && (remote || hook_shared.pending_enter.swap(false,Ordering::SeqCst)) {
-                    skip_emergency.store(true,Ordering::SeqCst);
-                    hook_shared.set_active(false);
-                    *hook_shared.pending_enter_since.lock().unwrap()=None;
-                    hook_shared.send(Wire::Back);
-                    hook_shared.return_cursor();
-                    return None;
+                if remote {shared.keyboard_sent.fetch_add(1,Ordering::Relaxed);}
+                if input::is_modifier(k) && self.held.insert(k) && !remote {
+                    self.local_modifiers.insert(k);
+                }
+                if k==Key::F12 && self.skip_f12 {return true;}
+                if k==Key::F12 && (remote || shared.pending_enter.swap(false,Ordering::SeqCst)) {
+                    self.skip_f12=true;
+                    shared.set_active(false);
+                    *shared.pending_enter_since.lock().unwrap()=None;
+                    shared.send(Wire::Back);
+                    shared.return_cursor();
+                    return true;
                 }
                 // One exact lookup for the complete source chord. There is
                 // no modifier-wide fallback and no same-OS remapping.
-                let source_chord=input::Chord::from_held(k,&p.lock().unwrap());
-                let target=if remote{*hook_shared.target.lock().unwrap()}else{me};
+                let source_chord=input::Chord::from_held(k,&self.held);
+                let target=if remote{*shared.target.lock().unwrap()}else{me};
                 let mapped=if remote {
-                    hook_shared.shortcuts.read().unwrap().find(
-                        me,target,k,&p.lock().unwrap())
+                    shared.shortcuts.read().unwrap().find(
+                        me,target,k,&self.held)
                 }else{None};
                 let actual=if remote{mapped.unwrap_or(source_chord)}else{source_chord};
-                if actual.is_copy(target){hook_shared.clipboard_copy(remote);}
-                if actual.is_paste(target) && hook_shared.clipboard_paste(remote) {
-                    ignored.lock().unwrap().insert(k);
-                    return None;
+                if actual.is_copy(target){shared.clipboard_copy(remote);}
+                if actual.is_paste(target) && shared.clipboard_paste(remote) {
+                    self.suppressed.insert(k);
+                    return true;
                 }
                 if let Some(target_chord)=mapped {
-                    ignored.lock().unwrap().insert(k);
-                    hook_shared.shortcuts_matched.fetch_add(1,Ordering::Relaxed);
-                    hook_shared.send(Wire::Shortcut(target_chord));
-                    return None;
+                    self.suppressed.insert(k);
+                    shared.shortcuts_matched.fetch_add(1,Ordering::Relaxed);
+                    shared.send(Wire::Shortcut(target_chord));
+                    return true;
                 }
             }
             EventType::KeyRelease(k)=>{
-                p.lock().unwrap().remove(&k);
-                if ignored.lock().unwrap().remove(&k){return None;}
-                if k==Key::F12 && skip_emergency.swap(false,Ordering::SeqCst){return None;}
+                self.held.remove(&k);
+                // A modifier pressed locally must also be released locally
+                // if the cursor crossed the boundary in between.
+                let forwarded=self.forwarded.remove(&k);
+                if self.local_modifiers.remove(&k) && remote {
+                    shared.send(Wire::Input(EventType::KeyRelease(k)));
+                    return false;
+                }
+                if self.suppressed.remove(&k) && !forwarded {return true;}
+                if k==Key::F12 && std::mem::take(&mut self.skip_f12){return true;}
             }
             EventType::Wheel{..} if remote && cfg!(target_os="windows") => {
                 // Forwarded by the Windows Raw Input listener at full wheel
-                // precision. Suppress duplicate rdev wheel callbacks.
-                return None;
+                // precision. Suppress duplicate wheel callbacks.
+                return true;
             }
             EventType::ButtonPress(_) if remote => {
                 // Windows forwards RAWMOUSE button flags instead of duplicating
-                // these rdev hook events. The hook still suppresses local input.
+                // these events. The hook still suppresses local input.
                 #[cfg(not(target_os="windows"))]
                 {
-                    hook_shared.mouse_down_captured.fetch_add(1,Ordering::Relaxed);
-                    hook_shared.send(Wire::Input(et));
+                    shared.mouse_down_captured.fetch_add(1,Ordering::Relaxed);
+                    shared.send(Wire::Input(et));
                 }
-                return None;
+                return true;
             }
             EventType::ButtonRelease(_) if remote => {
                 #[cfg(not(target_os="windows"))]
                 {
-                    hook_shared.mouse_up_captured.fetch_add(1,Ordering::Relaxed);
-                    hook_shared.send(Wire::Input(et));
+                    shared.mouse_up_captured.fetch_add(1,Ordering::Relaxed);
+                    shared.send(Wire::Input(et));
                 }
-                return None;
+                return true;
             }
             EventType::MouseMove{x,y}=>{
                 if remote {
                     // Raw Input / CGEventTap sends actual device deltas
                     // independently from this absolute-position grab hook.
                     // Suppress local movement while controlling the peer.
-                    return None;
+                    return true;
                 }
-                let (x,y)=(x as i32-hook_shared.virtual_origin().0,
-                            y as i32-hook_shared.virtual_origin().1);
-                let layout=*hook_shared.layout.lock().unwrap();
-                let remote=hook_shared.remote_displays.lock().unwrap();
-                let local_idx=hook_shared.local_display_index.load(Ordering::Relaxed);
-                let remote_idx=hook_shared.remote_display_index.load(Ordering::Relaxed);
+                let local=shared.local_desktop();
+                let (x,y)=((x as i32).saturating_sub(local.origin_x),
+                           (y as i32).saturating_sub(local.origin_y));
+                let layout=*shared.layout.lock().unwrap();
+                let remote=shared.remote_displays.lock().unwrap();
+                let Some((local_idx,remote_idx,layout))=model::resolve_layout(layout,
+                    &local.displays,&remote,shared.local_display_index.load(Ordering::Relaxed),
+                    shared.remote_display_index.load(Ordering::Relaxed)) else{return false;};
                 let entry=model::entering_multi(layout,x,y,
-                    &hook_shared.local_displays(),&remote,local_idx,remote_idx);
+                    &local.displays,&remote,local_idx,remote_idx);
                 drop(remote);
-                if !hook_shared.pending_enter.load(Ordering::Relaxed){
+                if !shared.pending_enter.load(Ordering::Relaxed){
                     if let Some((rx,ry))=entry{
-                        *hook_shared.entry_local.lock().unwrap()=(x,y);
-                        hook_shared.pending_enter.store(true,Ordering::SeqCst);
-                        *hook_shared.pending_enter_since.lock().unwrap()=Some(std::time::Instant::now());
-                        hook_shared.send(Wire::Enter{x:rx,y:ry,side:layout.side,remote_display:remote_idx});
-                        return Some(event);
+                        *shared.entry_local.lock().unwrap()=(x,y);
+                        shared.pending_enter.store(true,Ordering::SeqCst);
+                        *shared.pending_enter_since.lock().unwrap()=Some(std::time::Instant::now());
+                        shared.send(Wire::Enter{x:rx,y:ry,side:layout.side,remote_display:remote_idx});
+                        return false;
                     }
                 }
-                return Some(event);
+                return false;
             }
             _=>{}
         }
@@ -1116,21 +1212,67 @@ fn capture(shared:Arc<Shared>) {
             // Windows Fn/Globe is not a portable key. Emitting this as a
             // synthetic macOS event can invoke system Dictation.
             if matches!(et,EventType::KeyPress(Key::Function)|EventType::KeyRelease(Key::Function)){
-                return None;
+                return true;
             }
-            hook_shared.send(Wire::Input(et));
-            None
-        }else{Some(event)}
-    }){
+            if let EventType::KeyPress(k)=et {self.forwarded.insert(k);}
+            shared.send(Wire::Input(et));
+            true
+        }else{false}
+    }
+}
+
+fn capture(shared:Arc<Shared>) {
+    #[cfg(windows)]
+    let result=windows_input::run(shared.clone());
+    #[cfg(not(windows))]
+    let result={
+        let input=std::cell::RefCell::new(ControllerInput::default());
+        let target=shared.clone();
+        rdev::grab(move |event| {
+            if input.borrow_mut().route(&target,Platform::local(),event.event_type) {None} else {Some(event)}
+        }).map_err(|e|format!("{e:?}"))
+    };
+    if let Err(e)=result {
         shared.capture_started.store(false,Ordering::SeqCst);
+        if shared.is_receiver.load(Ordering::SeqCst){return;}
         shared.close();
-        shared.fatal(UiStatus::InputHookFailed(format!("{e:?}")));
+        shared.fatal(UiStatus::InputHookFailed(e));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keyboard_click_and_paste_keep_control_without_motion(){
+        let start=Instant::now();
+        let mut guard=EntryGuard::default();
+        for msg in [
+            Wire::Input(EventType::KeyPress(Key::KeyA)),
+            Wire::Input(EventType::KeyRelease(Key::KeyA)),
+            Wire::Input(EventType::ButtonPress(rdev::Button::Left)),
+            Wire::Shortcut(input::Chord::paste(Platform::Mac)),
+            Wire::ClipboardBegin{bytes:100},
+            Wire::Scroll{dx:0,dy:1},Wire::MoveBy{dx:1,dy:0}
+        ]{
+            guard.begin(start);
+            guard.observe(&msg);
+            guard.observe(&Wire::Ping(1));
+            assert!(!guard.expired(start+Duration::from_secs(4)),"{msg:?}");
+        }
+    }
+    #[test]
+    fn idle_entry_still_returns_once_even_with_heartbeats(){
+        let start=Instant::now();
+        let mut guard=EntryGuard::default();
+        guard.begin(start);
+        for msg in [Wire::Ping(1),Wire::MoveBy{dx:0,dy:0},Wire::ClipboardChanged]{
+            guard.observe(&msg);
+        }
+        assert!(!guard.expired(start+Duration::from_secs(2)));
+        assert!(guard.expired(start+Duration::from_secs(4)));
+        assert!(!guard.expired(start+Duration::from_secs(5)));
+    }
     #[test] fn fractional_gain_keeps_subpixel_motion(){
         let mut m=MotionScale::default();
         assert_eq!(m.scale(1,0,0.5),(0,0));
@@ -1214,3 +1356,6 @@ mod session_liveness_tests{
         assert!(!transport_address_lost(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),&[]));
     }
 }
+
+#[cfg(test)]
+mod regression_tests;

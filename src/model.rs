@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum Side { Left, Right, Top, Bottom }
-
-impl Default for Side { fn default() -> Self { Self::Right } }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum Side { Left, #[default] Right, Top, Bottom }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Layout {
@@ -40,12 +38,29 @@ pub fn desktop_size(displays:&[Display])->Screen {
 }
 pub fn closest_on_displays(displays:&[Display],x:i32,y:i32)->(i32,i32){
     displays.iter().map(|d|d.closest(x,y))
-        .min_by_key(|&(px,py)| (px as i64-x as i64).pow(2)+(py as i64-y as i64).pow(2))
+        .min_by_key(|&(px,py)| (px as i128-x as i128).pow(2)+(py as i128-y as i128).pow(2))
         .unwrap_or((x,y))
 }
 pub fn single_display(screen:Screen)->Vec<Display>{
     vec![Display{x:0,y:0,w:screen.w,h:screen.h}]
 }
+/// The saved pair may be absent during startup or after a monitor change.
+/// Resolve the same fallback in the editor and hook without losing preferences.
+pub fn resolve_layout(layout:Layout,local:&[Display],remote:&[Display],li:usize,ri:usize)
+    ->Option<(usize,usize,Layout)>{
+    let li=li.min(local.len().checked_sub(1)?);
+    let ri=ri.min(remote.len().checked_sub(1)?);
+    Some((li,ri,layout.clamp(local[li].screen(),remote[ri].screen())))
+}
+
+/// A Hello describes a normalized desktop. Reject inconsistent or overflowing
+/// geometry before it reaches screen arithmetic or the input callback.
+pub fn valid_desktop(screen:Screen,displays:&[Display])->bool{
+    (100..=i32::MAX/4).contains(&screen.w) && (100..=i32::MAX/4).contains(&screen.h)
+        && displays.iter().all(|d|d.x>=0 && d.y>=0 && d.w>=100 && d.h>=100
+            && d.w<=screen.w-d.x && d.h<=screen.h-d.y)
+}
+
 /// A remote display group is positioned so selected remote/local displays
 /// share the chosen edge. Display geometry is normalized to each desktop.
 pub fn group_origin(
@@ -69,8 +84,6 @@ pub fn entering_multi(
 )->Option<(i32,i32)>{
     let l=local.get(local_index)?;
     let r=remote.get(remote_index)?;
-    let (gx,gy)=group_origin(layout,local,remote,local_index,remote_index);
-    let (rx,ry)=(x-gx,y-gy);
     let at_edge=match layout.side {
         Side::Right=>x>=l.x+l.w-3 && x<l.x+l.w && y>=l.y && y<l.y+l.h,
         Side::Left=>x<=l.x+2 && x>=l.x && y>=l.y && y<l.y+l.h,
@@ -78,6 +91,8 @@ pub fn entering_multi(
         Side::Bottom=>y>=l.y+l.h-3 && y<l.y+l.h && x>=l.x && x<l.x+l.w,
     };
     if !at_edge{return None;}
+    let (gx,gy)=group_origin(layout,local,remote,local_index,remote_index);
+    let (rx,ry)=(x-gx,y-gy);
     let (rx,ry)=match layout.side {
         Side::Right=>(r.x+3,ry),
         Side::Left=>(r.x+r.w-4,ry),
@@ -88,12 +103,30 @@ pub fn entering_multi(
     // Do not steal the pointer from a neighboring local monitor. Only an
     // exposed physical edge can switch between computers.
     let (nx,ny)=match layout.side{
-        Side::Right=>(x+4,y),Side::Left=>(x-4,y),
-        Side::Top=>(x,y-4),Side::Bottom=>(x,y+4),
+        Side::Right=>(l.x+l.w,y),Side::Left=>(l.x-1,y),
+        Side::Top=>(x,l.y-1),Side::Bottom=>(x,l.y+l.h),
     };
     if local.iter().any(|d|d.contains(nx,ny)){return None;}
     Some(r.closest(rx,ry))
 }
+// The first usable point is the start of the overlap or the end of a
+// neighboring display. Check those boundaries instead of scanning pixels.
+fn exposed_overlap(local:&[Display],l:Display,r:Display,layout:Layout)->bool{
+    let vertical=matches!(layout.side,Side::Left|Side::Right);
+    let (origin,length,other)=if vertical{(l.y,l.h,r.h)}else{(l.x,l.w,r.w)};
+    let start=origin+layout.offset.max(0);
+    let end=origin+length.min(layout.offset+other);
+    std::iter::once(start).chain(local.iter().map(|d|if vertical{d.y+d.h}else{d.x+d.w}))
+        .filter(|&p|p>=start && p<end)
+        .any(|p|{
+            let (x,y)=match layout.side{
+                Side::Left=>(l.x-1,p),Side::Right=>(l.x+l.w,p),
+                Side::Top=>(p,l.y-1),Side::Bottom=>(p,l.y+l.h),
+            };
+            !local.iter().any(|d|d.contains(x,y))
+        })
+}
+
 /// Find the nearest exposed local-display edge to a freely dragged remote
 /// panel, then determine the snapped side and perpendicular offset.
 pub fn snap_to_edge(
@@ -103,49 +136,31 @@ pub fn snap_to_edge(
     let r=remote.get(remote_index).or_else(||remote.first()).copied()
         .unwrap_or(Display{x:0,y:0,w:1920,h:1080});
     let mut best=None::<(i64,usize,Layout)>;
-    for (i,l) in local.iter().enumerate(){
-        let overlap_y=(dragged_y+r.h).min(l.y+l.h)-dragged_y.max(l.y);
-        let overlap_x=(dragged_x+r.w).min(l.x+l.w)-dragged_x.max(l.x);
-        for (side,edge_gap,overlap,offset) in [
-            (Side::Right,(dragged_x-(l.x+l.w)).abs(),overlap_y,dragged_y-l.y),
-            (Side::Left,(dragged_x+r.w-l.x).abs(),overlap_y,dragged_y-l.y),
-            (Side::Top,(dragged_y+r.h-l.y).abs(),overlap_x,dragged_x-l.x),
-            (Side::Bottom,(dragged_y-(l.y+l.h)).abs(),overlap_x,dragged_x-l.x)
+    for (i,&l) in local.iter().enumerate(){
+        let x=i64::from(dragged_x)-i64::from(l.x);
+        let y=i64::from(dragged_y)-i64::from(l.y);
+        for (side,gap,offset) in [
+            (Side::Right,x-i64::from(l.w),y),
+            (Side::Left,x+i64::from(r.w),y),
+            (Side::Top,y+i64::from(r.h),x),
+            (Side::Bottom,y-i64::from(l.h),x)
         ]{
-            let score=edge_gap as i64 + if overlap<=0{(-overlap+100) as i64}else{0};
-            let candidate=(score,i,Layout{side,offset});
-            if best.as_ref().is_none_or(|v|score<v.0){best=Some(candidate);}
+            let offset=offset.clamp(i32::MIN as i64,i32::MAX as i64) as i32;
+            let layout=Layout{side,offset}.clamp(l.screen(),r.screen());
+            let score=gap.abs()+i64::from(offset.abs_diff(layout.offset));
+            if best.as_ref().is_none_or(|v|score<v.0) && exposed_overlap(local,l,r,layout){
+                best=Some((score,i,layout));
+            }
         }
     }
     best.map(|(_,i,layout)|(i,layout)).unwrap_or((0,Layout::default()))
 }
 impl Layout {
-    pub fn origin(self, local: Screen, remote: Screen) -> (i32, i32) {
-        match self.side {
-            Side::Left => (-remote.w, self.offset),
-            Side::Right => (local.w, self.offset),
-            Side::Top => (self.offset, -remote.h),
-            Side::Bottom => (self.offset, local.h),
-        }
-    }
     pub fn clamp(self, local: Screen, remote: Screen) -> Self {
         let bound = if matches!(self.side, Side::Left | Side::Right) {
             (-remote.h + 24, local.h - 24)
         } else { (-remote.w + 24, local.w - 24) };
         Self {offset: self.offset.clamp(bound.0, bound.1), ..self }
-    }
-    pub fn entering(self, x:i32,y:i32,local:Screen, remote:Screen)->bool {
-        let (ox,oy)=self.origin(local,remote);
-        match self.side {
-            Side::Right => x >= local.w-3 && y >= oy && y < oy+remote.h,
-            Side::Left => x <= 2 && y >= oy && y < oy+remote.h,
-            Side::Top => y <= 2 && x >= ox && x < ox+remote.w,
-            Side::Bottom => y >= local.h-3 && x >= ox && x < ox+remote.w,
-        }
-    }
-    pub fn entry(self,x:i32,y:i32,local:Screen,remote:Screen)->(i32,i32) {
-        let (ox,oy)=self.origin(local,remote);
-        ((x-ox).clamp(3,remote.w-4),(y-oy).clamp(3,remote.h-4))
     }
     pub fn returning(self,x:i32,y:i32,remote:Screen)->bool {
         match self.side {
@@ -169,9 +184,8 @@ impl Platform {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum Language { Zh, En }
-impl Default for Language { fn default()->Self { Self::Zh } }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum Language { #[default] Zh, En }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -207,7 +221,7 @@ impl Default for Settings {
         role_server: false, address:"192.168.1.10:24881".into(),
         secret:String::new(), layout:Layout::default(),
         shortcut_mappings:crate::input::presets(),clipboard:true,
-        language:Language::Zh, listen_port:24881, auto_start_receiver:true,
+        language:Language::Zh, listen_port:crate::wire::PORT, auto_start_receiver:true,
         auto_check_updates:true,update_download_dir:String::new(),
         mouse_speed:1.6,scroll_speed:3.0,side_buttons_native:false,
         local_display:0,remote_display:0,
@@ -232,14 +246,7 @@ pub fn load()->Settings {
     new_path.and_then(|p| std::fs::read(p).ok())
         .or_else(|| legacy_path.and_then(|p| std::fs::read(p).ok()))
         .and_then(|b| decode_settings(&b))
-        .map(|(mut s,migrated)| {
-            if s.listen_port < 1024 {s.listen_port=24881;}
-            if !s.mouse_speed.is_finite() || !(0.5..=4.0).contains(&s.mouse_speed) {
-                s.mouse_speed=1.6;
-            }
-            if !s.scroll_speed.is_finite() || !(0.1..=16.0).contains(&s.scroll_speed){
-                s.scroll_speed=3.0;
-            }
+        .map(|(s,migrated)| {
             if migrated {save(&s);}
             s
         })
@@ -254,6 +261,13 @@ fn decode_settings(bytes:&[u8])->Option<(Settings,bool)>{
     let legacy_disabled=value.get("remap").and_then(|v|v.as_bool())==Some(false);
     let mut settings:Settings=serde_json::from_value(value).ok()?;
     if migrated && legacy_disabled {settings.shortcut_mappings.clear();}
+    if settings.listen_port < 1024 {settings.listen_port=crate::wire::PORT;}
+    if !settings.mouse_speed.is_finite() || !(0.5..=4.0).contains(&settings.mouse_speed) {
+        settings.mouse_speed=1.6;
+    }
+    if !settings.scroll_speed.is_finite() || !(0.1..=16.0).contains(&settings.scroll_speed){
+        settings.scroll_speed=3.0;
+    }
     Some((settings,migrated))
 }
 pub fn save(s:&Settings){
@@ -266,6 +280,33 @@ pub fn save(s:&Settings){
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_hello_geometry_is_rejected_before_use(){
+        let screen=Screen::new(1000,800);
+        let d=Display{x:0,y:0,w:1000,h:800};
+        assert!(valid_desktop(screen,&[d]));
+        assert!(valid_desktop(screen,&[]));
+        assert!(!valid_desktop(Screen{w:i32::MAX,h:100},&[]));
+        for bad in [Display{x:-1,..d},Display{w:0,..d},Display{y:i32::MAX,..d},Display{h:801,..d}]{
+            assert!(!valid_desktop(screen,&[bad]));
+        }
+    }
+    #[test]
+    fn snap_skips_a_seam_between_adjacent_local_monitors(){
+        let local=[Display{x:0,y:0,w:1000,h:800},Display{x:1000,y:0,w:1000,h:800}];
+        let remote=single_display(Screen::new(700,600));
+        let (index,layout)=snap_to_edge(&local,&remote,0,1000,100);
+        let d=local[index];
+        assert!((0..d.w).any(|x|[d.y,d.y+d.h-1].into_iter().any(|y|
+            entering_multi(layout,d.x+x,y,&local,&remote,index,0).is_some()))
+            || (0..d.h).any(|y|[d.x,d.x+d.w-1].into_iter().any(|x|
+                entering_multi(layout,x,d.y+y,&local,&remote,index,0).is_some())));
+    }
+    #[test]
+    fn nearest_screen_handles_extreme_diagonal_motion(){
+        let d=single_display(Screen::new(1000,800));
+        assert_eq!(closest_on_displays(&d,i32::MIN,i32::MIN),(0,0));
+    }
     #[test] fn dropped_screens_snap_with_zero_gap_on_all_four_sides(){
         // A freely dragged remote rectangle from any side must end with
         // exactly touching edges. No intermediate snapping during drag.
@@ -305,9 +346,9 @@ mod tests {
     #[test] fn offset_mapping(){
         let a=Screen::new(1920,1080); let b=Screen::new(1440,900);
         let l=Layout {side: Side::Right, offset:100};
-        assert!(l.entering(1919,200,a,b));
-        assert_eq!(l.entry(1919,200,a,b),(3,100));
-        assert!(!l.entering(1919,20,a,b));
+        let (a,b)=(single_display(a),single_display(b));
+        assert_eq!(entering_multi(l,1919,200,&a,&b,0,0),Some((3,100)));
+        assert_eq!(entering_multi(l,1919,20,&a,&b,0,0),None);
     }
     #[test] fn fresh_mac_install_starts_as_receiver(){
         let mac=fresh_install_defaults(Platform::Mac);
@@ -316,6 +357,14 @@ mod tests {
         assert!(mac.auto_start_receiver);
         assert!(!windows.role_server);
         assert!(windows.auto_start_receiver);
+    }
+    #[test]
+    fn invalid_saved_speeds_and_ports_reset_independently(){
+        let (s,_)=decode_settings(br#"{"listen_port":80,"scroll_speed":0.01,"mouse_speed":9.0}"#).unwrap();
+        assert_eq!((s.listen_port,s.scroll_speed,s.mouse_speed),(crate::wire::PORT,3.0,1.6));
+        let (s,_)=decode_settings(br#"{"listen_port":1024,"scroll_speed":0.1,"mouse_speed":4.0}"#).unwrap();
+        assert_eq!((s.listen_port,s.scroll_speed,s.mouse_speed),(1024,0.1,4.0));
+        assert!(decode_settings(b"not json").is_none());
     }
     #[test] fn backwards_compatible_settings(){
         let old=r#"{"role_server":false,"address":"192.168.1.2:24881","secret":"","layout":{"side":"Right","offset":0},"remap":true,"clipboard":true}"#;
@@ -351,12 +400,11 @@ mod tests {
         let local=Screen::new(1920,1080);
         let remote=Screen::new(1440,900);
         let top=Layout{side:Side::Top,offset:150};
-        assert!(top.entering(250,0,local,remote));
-        assert!(!top.entering(50,0,local,remote));
-        assert_eq!(top.entry(250,0,local,remote),(100,remote.h-4));
+        let (a,b)=(single_display(local),single_display(remote));
+        assert_eq!(entering_multi(top,250,0,&a,&b,0,0),Some((100,remote.h-4)));
+        assert_eq!(entering_multi(top,50,0,&a,&b,0,0),None);
         let bottom=Layout{side:Side::Bottom,offset:-90};
-        assert!(bottom.entering(150,1079,local,remote));
-        assert_eq!(bottom.entry(150,1079,local,remote),(240,3));
+        assert_eq!(entering_multi(bottom,150,1079,&a,&b,0,0),Some((240,3)));
     }
     #[test] fn multi_monitor_edge_and_snap(){
         let local=vec![
@@ -386,8 +434,7 @@ mod tests {
         for s in [Side::Left,Side::Right,Side::Top,Side::Bottom] {
             let l=Layout{side:s,offset:0};
             let (x,y)=match s {Side::Left=>(0,500), Side::Right=>(1919,500),Side::Top=>(900,0),Side::Bottom=>(900,1079)};
-            assert!(l.entering(x,y,a,b));
-            let (rx,ry)=l.entry(x,y,a,b);
+            let (rx,ry)=entering_multi(l,x,y,&single_display(a),&single_display(b),0,0).unwrap();
             assert!(rx>=3 && ry>=3 && rx<=b.w-4 && ry<=b.h-4);
         }
     }

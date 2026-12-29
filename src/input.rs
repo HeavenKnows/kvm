@@ -139,6 +139,7 @@ impl Chord {
     /// Execution backend only: a Control+Arrow TARGET rule uses the macOS
     /// HID event source so Mission Control can recognize the synthetic chord.
     /// This never creates an implicit mapping.
+    #[cfg(any(target_os="macos",test))]
     pub fn is_mac_system_control_arrow(self)->bool{
         self.mods==CTRL && matches!(self.key,
             Key::LeftArrow|Key::RightArrow|Key::UpArrow|Key::DownArrow)
@@ -182,18 +183,35 @@ impl ShortcutTable {
         if source==target{return None;}
         self.rules.get(&(source==Platform::Windows,Chord::from_held(key,pressed))).copied()
     }
+    #[cfg(test)]
     pub fn len(&self)->usize{self.rules.len()}
     pub fn errors(&self)->usize{self.errors}
 }
-pub fn primary(k:Key,p:Platform)->bool{
-    match p{
-        Platform::Windows=>matches!(k,Key::ControlLeft|Key::ControlRight),
-        Platform::Mac=>matches!(k,Key::MetaLeft|Key::MetaRight)
-    }
+pub fn is_modifier(k:Key)->bool{
+    matches!(k,Key::ControlLeft|Key::ControlRight|Key::ShiftLeft|Key::ShiftRight|
+        Key::Alt|Key::AltGr|Key::MetaLeft|Key::MetaRight)
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn first_valid_rule_wins_per_direction_and_exact_chord(){
+        use Platform::*;
+        let mappings=[
+            ShortcutMapping::new(Windows,"Ctrl+J","F12"),
+            ShortcutMapping::new(Windows,"Ctrl+J","Cmd+K"),
+            ShortcutMapping::new(Windows,"control + j","Alt+J"),
+            ShortcutMapping::new(Mac,"Ctrl+J","Ctrl+K"),
+        ];
+        let table=ShortcutTable::compile(&mappings);
+        assert_eq!((table.len(),table.errors()),(2,2));
+        let mut held=HashSet::from([Key::ControlRight]);
+        assert_eq!(table.find(Windows,Mac,Key::KeyJ,&held),Some(Chord::parse("Command+K").unwrap()));
+        assert_eq!(table.find(Mac,Windows,Key::KeyJ,&held),Some(Chord::parse("Ctrl+K").unwrap()));
+        held.insert(Key::ShiftLeft);
+        assert!(table.find(Windows,Mac,Key::KeyJ,&held).is_none());
+    }
+
     #[test]
     fn presets_are_explicit_and_editable(){
         let p=presets();

@@ -64,6 +64,8 @@ First install: open the DMG and drag kvm.app to Applications.
 Later: use kvm Overview -> Check for updates -> Download & install.
 No shell script is needed for normal installation or updating.
 Diagnostic only: bash install-kvm.sh --check-keychain
+Local builds: --setup initializes a personal identity once, --check verifies it,
+and --sign-only PATH.app signs a staged build without installing or quitting kvm.
 
 USAGE
   exit 0
@@ -113,7 +115,7 @@ resolve_keychain(){
   echo "kvm: No accessible user keychain. Open Keychain Access, restore/select your login keychain, then retry." >&2
   return 1
 }
-hash(){
+signing_hash(){
   local identities
   # Do not expand an empty Bash array under set -u: the system /bin/bash on
   # macOS can abort here with "keychains[@]: unbound variable". The old code
@@ -124,17 +126,27 @@ hash(){
     identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
   fi
   printf '%s\n' "$identities" | awk -F'"' -v cn="$NAME" \
-    '$2==cn{n=$1;sub(/^[[:space:]]+[0-9]+\)[[:space:]]+/,"",n);gsub(/[[:space:]]/,"",n);print n;exit}'
+    '$2==cn{n=$1;sub(/^[[:space:]]+[0-9]+\)[[:space:]]+/,"",n);gsub(/[[:space:]]/,"",n);print n}' | sort -u
 }
-work(){ if [[ -z "$TMP" ]];then TMP="$(mktemp -d "${TMPDIR:-/tmp/}kvm-sign.XXXXXXXX")";fi; }
+work(){
+  local root="${TMPDIR:-/tmp}"
+  if [[ -z "$TMP" ]];then TMP="$(mktemp -d "${root%/}/kvm-sign.XXXXXXXX")";fi
+}
+existing_identity(){
+  local h chain
+  if [[ -z "${KVM_KEYCHAIN_PATH:-}" ]];then
+    h="$(signing_hash)"
+    if [[ -n "$h" ]];then printf '%s\n' "$h";return;fi
+  fi
+  chain="$(resolve_keychain)" || return 1
+  signing_hash "$chain"
+}
 setup(){
   local h chain password
   # Preserve a prior signing identity even if the default keychain changes.
-  h="$(hash)"
+  h="$(existing_identity)" || err "未找到可用的用户钥匙串。请在“钥匙串访问”中检查登录钥匙串。"
   if [[ -n "$h" ]];then printf '%s\n' "$h";return;fi
-  chain="$(resolve_keychain)" || err "未找到可用的用户钥匙串。请在“钥匙串访问”中检查登录钥匙串。"
-  h="$(hash "$chain")"
-  if [[ -n "$h" ]];then printf '%s\n' "$h";return;fi
+  chain="$(resolve_keychain)" || err "签名钥匙串不可用。"
   if security find-certificate -c "$NAME" >/dev/null 2>&1 ||
      security find-certificate -c "$NAME" "$chain" >/dev/null 2>&1;then
     err "Existing local certificate is unavailable for code signing in the selected keychain; unlock or repair it in Keychain Access."
@@ -166,24 +178,38 @@ CONF
   # Restrict trust to user-level code signing, not SSL or the system trust store.
   security add-trusted-cert -r trustRoot -p codeSign -k "$chain" "$TMP/cert.pem" >/dev/null||
     err "User Code Signing trust failed. Inspect Keychain Access."
-  h="$(hash "$chain")"
+  h="$(signing_hash "$chain")"
   [[ -n "$h" ]]||err "Signing identity is not valid in the selected user keychain."
   say "Signing key saved in login keychain. Never delete or regenerate it."
   printf '%s\n' "$h"
 }
 if [[ "${1:-}" == "--check-keychain" ]];then
-  if [[ -n "$(hash)" ]];then say "Existing signing identity is accessible.";exit 0;fi
+  h="$(existing_identity)" || err "没有可用的用户登录钥匙串。"
+  if [[ -n "$h" ]];then
+    [[ "$h" =~ ^[[:xdigit:]]{40}$ ]] || err "Invalid or ambiguous signing identity. Check Keychain Access."
+    say "Existing signing identity is accessible."
+    exit 0
+  fi
   chain="$(resolve_keychain)"||err "没有可用的用户登录钥匙串。"
   say "Usable user keychain: $chain"
   exit 0
 fi
 if [[ "${1:-}" == "--setup" ]];then setup >/dev/null;say "Local signing initialized.";exit 0;fi
-if [[ "${1:-}" == "--check" ]];then
-  chain="$(resolve_keychain)"||err "没有可用的用户登录钥匙串。"
-  h="$(hash "$chain")";[[ -n "$h" ]]||err "Run --setup first."
+# Building must never change keychain trust or silently fall back to ad-hoc.
+if [[ "${1:-}" == "--check" || "${1:-}" == "--sign-only" ]];then
+  h="$(existing_identity)" || err "没有可用的用户登录钥匙串。"
+  [[ "$h" != *$'\n'* ]] || err "Multiple $NAME identities. Select one keychain with KVM_KEYCHAIN_PATH."
+  [[ "$h" =~ ^[[:xdigit:]]{40}$ ]] || err "No valid $NAME identity. Check your keychain or run --setup once."
   say "Local signing identity: $h"
-  if [[ -d "$DEST" ]];then codesign -d -r- "$DEST" 2>&1|grep 'designated =>'||true;fi
-  exit 0
+  if [[ "$1" == "--check" ]];then
+    if [[ -d "$DEST" ]];then codesign -d -r- "$DEST" 2>&1|grep 'designated =>'||true;fi
+    exit 0
+  fi
+  [[ $# == 2 && "$2" == *.app && "$GUI" == 0 ]] || err "Expected --sign-only PATH.app"
+  SIGN_ONLY=1
+  shift
+else
+  SIGN_ONLY=0
 fi
 SOURCE="${1:-$ROOT/kvm.app}"
 [[ -e "$SOURCE" ]]||err "Supply the .dmg or .app path, or run from the mounted DMG."
@@ -202,29 +228,31 @@ esac
 bundle="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SOURCE/Contents/Info.plist")"
 [[ "$bundle" == "$ID" ]]||err "Unexpected bundle identifier: $bundle"
 [[ -x "$SOURCE/Contents/MacOS/kvm" ]]||err "Missing kvm executable."
-# First verify the downloaded app bundle's original signature. This detects
-# corruption before we replace its signature with the user's stable identity.
-codesign --verify --strict "$SOURCE" ||
-  err "Downloaded kvm.app is modified or corrupt. Download it again from the project Actions."
-if pgrep -x kvm >/dev/null;then err "Quit running kvm from the menu bar first.";fi
-ditto "$SOURCE" "$TMP/kvm.app"
-# setup() writes diagnostics to stderr and returns only the certificate hash.
-# Avoid a tail pipeline, which could hide setup failures and build an invalid
-# designated requirement from an empty hash.
-h="$(setup)"||err "Could not initialize the personal signing certificate."
+if [[ "$SIGN_ONLY" == 1 ]];then
+  # Local bundles are assembled from scratch and have no bundle signature yet.
+  sign_target="$SOURCE"
+else
+  # Updates must verify the original bundle before any re-signing.
+  codesign --verify --strict "$SOURCE" ||
+    err "Downloaded kvm.app is modified or corrupt. Download it again."
+  if pgrep -x kvm >/dev/null;then err "Quit running kvm from the menu bar first.";fi
+  sign_target="$TMP/kvm.app"
+  ditto "$SOURCE" "$sign_target"
+  h="$(setup)"||err "Could not initialize the personal signing certificate."
+fi
 [[ "$h" =~ ^[[:xdigit:]]{40}$ ]]||err "Invalid signing identity."
-req="designated => identifier \"$ID\" and certificate leaf = H\"$h\""
-sign_args=(--force --sign "$h" --timestamp=none -r "$req")
-if [[ "$(hash)" != "$h" ]];then
+req="identifier \"$ID\" and certificate leaf = H\"$h\""
+sign_args=(--force --sign "$h" --timestamp=none -r "=designated => $req")
+if [[ -n "${KVM_KEYCHAIN_PATH:-}" || "$(signing_hash)" != "$h" ]];then
   chain="$(resolve_keychain)"||err "签名钥匙串不可用。"
   sign_args+=(--keychain "$chain")
 fi
-codesign "${sign_args[@]}" "$TMP/kvm.app"||
+codesign "${sign_args[@]}" "$sign_target"||
   err "Signing failed. Check your Keychain Access permissions."
-codesign --verify --strict "$TMP/kvm.app"||err "Signed app could not be verified."
-newdr="$(codesign -d -r- "$TMP/kvm.app" 2>&1|grep 'designated =>'|sed 's#^[[:space:]]*##')"
-[[ -n "$newdr" ]]||err "Missing designated requirement."
-if echo "$newdr"|grep -qi 'designated => cdhash';then err "Result is ad-hoc, not stable.";fi
+codesign --verify --strict -R="$req" "$sign_target"||err "Signed app could not be verified."
+newdr="$(codesign -d -r- "$sign_target" 2>&1|grep 'designated =>'|sed 's#^[[:space:]]*##')"
+[[ "$newdr" == *"$ID"* && "$newdr" == *"certificate leaf"* ]] || err "Missing stable designated requirement."
+if [[ "$SIGN_ONLY" == 1 ]];then exit 0;fi
 if [[ -d "$DEST" ]];then
   olddr="$(codesign -d -r- "$DEST" 2>&1|grep 'designated =>'|sed 's#^[[:space:]]*##'||true)"
   if [[ "$olddr" != "$newdr" ]];then

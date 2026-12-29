@@ -35,12 +35,12 @@ pub enum Wire {
     ClipboardChanged,
 }
 
-fn frame_write(s:&mut TcpStream, bytes:&[u8])->io::Result<()> {
+fn frame_write(s:&mut impl Write, bytes:&[u8])->io::Result<()> {
     if bytes.is_empty() || bytes.len()>MAX_FRAME { return Err(io::Error::new(io::ErrorKind::InvalidData,"frame size")); }
     s.write_all(&(bytes.len() as u16).to_be_bytes())?;
     s.write_all(bytes)
 }
-fn frame_read(s:&mut TcpStream)->io::Result<Vec<u8>> {
+fn frame_read(s:&mut impl Read)->io::Result<Vec<u8>> {
     let mut h=[0;2]; s.read_exact(&mut h)?;
     let n=u16::from_be_bytes(h) as usize;
     if n==0 || n>MAX_FRAME { return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid frame")); }
@@ -94,8 +94,8 @@ fn record_fault(out:&Arc<Mutex<Option<String>>>,text:String) {
     let mut slot=out.lock().unwrap();
     if slot.is_none(){*slot=Some(text);}
 }
-pub fn connect(mut stream:TcpStream,secret:&str,initiator:bool)
-    ->io::Result<(SyncSender<Wire>,Receiver<Wire>,TcpStream,Arc<Mutex<Option<String>>>)>
+type Connection=(SyncSender<Wire>,Receiver<Wire>,TcpStream,Arc<Mutex<Option<String>>>);
+pub fn connect(mut stream:TcpStream,secret:&str,initiator:bool)->io::Result<Connection>
 {
     // A receiver may accept() from a nonblocking TcpListener. On some
     // systems the accepted socket retains O_NONBLOCK. Noise framing below
@@ -170,6 +170,35 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    #[test]
+    fn frame_size_limits_and_truncated_payloads(){
+        let mut bytes=Vec::new();
+        for n in [0,MAX_FRAME+1]{
+            assert_eq!(frame_write(&mut bytes,&vec![0;n]).unwrap_err().kind(),io::ErrorKind::InvalidData);
+            assert!(bytes.is_empty());
+            let header=(n as u16).to_be_bytes();
+            assert_eq!(frame_read(&mut &header[..]).unwrap_err().kind(),io::ErrorKind::InvalidData);
+        }
+        let packet=vec![17;MAX_FRAME];
+        frame_write(&mut bytes,&packet).unwrap();
+        assert_eq!(frame_read(&mut &bytes[..]).unwrap(),packet);
+        for len in [0,1,2,bytes.len()-1]{
+            assert_eq!(frame_read(&mut &bytes[..len]).unwrap_err().kind(),io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn mismatched_pairing_codes_never_establish_a_session(){
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr=listener.local_addr().unwrap();
+        let responder=std::thread::spawn(move ||{
+            let (socket,_)=listener.accept().unwrap();
+            assert!(connect(socket,"abcd1234",false).is_err());
+        });
+        assert!(connect(TcpStream::connect(addr).unwrap(),"abcd5678",true).is_err());
+        responder.join().unwrap();
+    }
+
     // Real TCP + Noise handshake + encrypted Hello/MoveBy/Back in both directions.
     // A compile-only test would miss framing, serialization and transport errors.
     #[test]
@@ -236,7 +265,7 @@ mod button_wire_tests {
             EventType::ButtonPress(rdev::Button::Middle),
             EventType::ButtonRelease(rdev::Button::Middle)
         ]{
-            let payload=rmp_serde::to_vec(&Wire::Input(event.clone())).unwrap();
+            let payload=rmp_serde::to_vec(&Wire::Input(event)).unwrap();
             match rmp_serde::from_slice::<Wire>(&payload).unwrap(){
                 Wire::Input(decoded)=>assert_eq!(format!("{decoded:?}"),format!("{event:?}")),
                 _=>panic!("button input wire event lost")

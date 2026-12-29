@@ -2,7 +2,7 @@
 //! the network/mouse receiver thread. All decoding is size bounded.
 use arboard::{Clipboard, ImageData};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+use std::{borrow::Cow, io::{Read, Write}, path::{Path, PathBuf}};
 
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const CHUNK_SIZE: usize = 16 * 1024;
@@ -39,14 +39,8 @@ pub fn on_platform_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 
 #[cfg(target_os = "macos")]
 pub fn change_count() -> Option<u64> {
-    use objc::{sel, sel_impl};
-    unsafe {
-        let board: *mut objc::runtime::Object =
-            objc::msg_send![objc::class!(NSPasteboard), generalPasteboard];
-        if board.is_null() { return None; }
-        let count: isize = objc::msg_send![board, changeCount];
-        Some(count as u64)
-    }
+    let board = objc2_app_kit::NSPasteboard::generalPasteboard();
+    board.changeCount().try_into().ok()
 }
 
 #[cfg(target_os = "windows")]
@@ -66,6 +60,7 @@ fn encode(content: &Content) -> Result<Vec<u8>, String> {
     Ok(encoded)
 }
 fn file_snapshot(paths: Vec<PathBuf>) -> Result<Content, String> {
+    if paths.is_empty() { return Err("Empty clipboard file list".into()); }
     if paths.len() > MAX_FILES { return Err("At most 16 files can be pasted at once".into()); }
     let mut files = Vec::new();
     let mut total = 0usize;
@@ -78,7 +73,10 @@ fn file_snapshot(paths: Vec<PathBuf>) -> Result<Content, String> {
         if total > MAX_BYTES - 8192 { return Err("Files exceed 32 MiB clipboard limit".into()); }
         let name = path.file_name().and_then(|n| n.to_str())
             .filter(|n| !n.is_empty()).ok_or("Invalid file name")?.to_owned();
-        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        // Enforce the limit even if the file grows after the metadata check.
+        let mut bytes = Vec::with_capacity(n);
+        std::fs::File::open(&path).and_then(|f| f.take(n as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|e| e.to_string())?;
         if bytes.len() != n { return Err("Clipboard file changed while being read".into()); }
         files.push(FileData { name, bytes });
     }
@@ -144,37 +142,52 @@ pub fn prepare(encoded: &[u8]) -> Result<Native, String> {
             }
             Ok(Native::Image(ImageData { width, height, bytes: Cow::Owned(rgba) }))
         }
-        Content::Files(files) => {
-            if files.is_empty() || files.len() > MAX_FILES { return Err("Invalid file list".into()); }
-            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)
-                .unwrap_or_default().as_nanos();
-            let directory = std::env::temp_dir().join("kvm-clipboard")
-                .join(format!("{}-{stamp}", std::process::id()));
-            std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-            let mut paths = Vec::with_capacity(files.len());
-            let mut total = 0usize;
-            for (i, file) in files.into_iter().enumerate() {
-                let name = std::path::Path::new(&file.name);
-                if name.components().count() != 1 || name.file_name().is_none()
-                    || file.name == "." || file.name == ".."
-                    || file.name.contains('/') || file.name.contains('\\')
-                    || file.name.contains(':') {
-                    return Err("Unsafe clipboard file name".into());
-                }
-                total = total.checked_add(file.bytes.len()).ok_or("File length overflow")?;
-                if total > MAX_BYTES { return Err("Clipboard files exceed 32 MiB".into()); }
-                let mut path = directory.join(&file.name);
-                let mut suffix = i;
-                while path.exists() {
-                    path = directory.join(format!("{suffix}-{}", file.name));
-                    suffix += 1;
-                }
-                std::fs::write(&path, file.bytes).map_err(|e| e.to_string())?;
-                paths.push(path);
-            }
-            Ok(Native::Files(paths))
-        }
+        Content::Files(files) => stage_files(files, &std::env::temp_dir().join("kvm-clipboard")),
     }
+}
+
+fn stage_files(files: Vec<FileData>, root: &Path) -> Result<Native, String> {
+    if files.is_empty() || files.len() > MAX_FILES { return Err("Invalid file list".into()); }
+    // Validate the entire batch before leaving any files on disk.
+    let mut total = 0usize;
+    for file in &files {
+        let name = &file.name;
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
+            return Err("Unsafe clipboard file name".into());
+        }
+        total = total.checked_add(file.bytes.len()).ok_or("File length overflow")?;
+        if total > MAX_BYTES { return Err("Clipboard files exceed 32 MiB".into()); }
+    }
+
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let directory = root.join(format!("{}-{:016x}", std::process::id(), rand::random::<u64>()));
+    std::fs::create_dir(&directory).map_err(|e| e.to_string())?;
+    let write_batch = || -> std::io::Result<Vec<PathBuf>> {
+        let mut paths = Vec::with_capacity(files.len());
+        for (i, file) in files.into_iter().enumerate() {
+            let mut path = directory.join(&file.name);
+            let mut suffix = i;
+            loop {
+                match std::fs::File::create_new(&path) {
+                    Ok(mut out) => {
+                        out.write_all(&file.bytes)?;
+                        paths.push(path);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        path = directory.join(format!("{suffix}-{}", file.name));
+                        suffix += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(paths)
+    };
+    write_batch().map(Native::Files).map_err(|error| {
+        let _ = std::fs::remove_dir_all(&directory);
+        error.to_string()
+    })
 }
 
 /// Reassemble a single ordered transfer. Bind authorization at Begin, not
@@ -209,6 +222,44 @@ impl Incoming {
 mod tests {
     use super::*;
     #[test]
+    fn image_round_trip_and_invalid_dimensions() {
+        let bytes = vec![0, 1, 254, 255, 255, 0, 0, 128];
+        let encoded = Native::Image(ImageData {
+            width: 1, height: 2, bytes: Cow::Borrowed(&[0, 1, 254, 255, 255, 0, 0, 128]),
+        }).encode().unwrap();
+        let Native::Image(image) = prepare(&encoded).unwrap() else { panic!() };
+        assert_eq!((image.width, image.height), (1, 2));
+        assert_eq!(image.bytes.as_ref(), bytes);
+        for (width, height) in [(0, 2), (2, 2), (usize::MAX, 2), (1, MAX_IMAGE_PIXELS + 1)] {
+            let data = Content::Image { width, height, rgba: bytes.clone() };
+            assert!(prepare(&encode(&data).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn file_snapshots_reject_empty_lists_and_non_files() {
+        assert!(file_snapshot(vec![]).is_err());
+        assert!(file_snapshot(vec![std::env::temp_dir()]).is_err());
+        assert!(file_snapshot(vec![PathBuf::new(); MAX_FILES + 1]).is_err());
+    }
+
+    #[test]
+    fn invalid_transfer_cannot_be_completed_by_later_chunks() {
+        let mut incoming = Incoming::default();
+        for bad in [vec![], vec![1; CHUNK_SIZE + 1]] {
+            incoming.begin(Some(1), 2);
+            incoming.chunk(&bad);
+            incoming.chunk(&[1, 2]);
+            assert!(incoming.finish().is_none());
+        }
+        incoming.begin(Some(1), 2);
+        incoming.chunk(&[1]);
+        incoming.begin(Some(2), 1);
+        incoming.chunk(&[2]);
+        assert_eq!(incoming.finish(), Some((2, vec![2])));
+    }
+
+    #[test]
     fn encoded_text_and_file_bounds() {
         let text = encode(&Content::Text("跨平台 clipboard".into())).unwrap();
         assert_eq!(rmp_serde::from_slice::<Content>(&text).unwrap(),
@@ -229,6 +280,18 @@ mod tests {
             incoming.chunk(&[0,0,0]);
             assert!(incoming.finish().is_none());
         }
+    }
+
+    #[test]
+    fn failed_file_batch_leaves_no_partial_files() {
+        let root = std::env::temp_dir().join(format!("kvm-batch-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        for name in ["", ".", "..", "../bad", "a/b", "c:\\x", "bad\0name", &"x".repeat(1000)] {
+            let files = ["ok", name].map(|name| FileData { name: name.into(), bytes: vec![1] });
+            assert!(stage_files(files.into(), &root).is_err());
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        }
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

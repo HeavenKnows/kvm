@@ -1,6 +1,6 @@
 //! OS-native *relative* mouse motion, independent of the cursor's screen edge.
-//! The existing rdev grab still decides which peer owns the pointer and
-//! suppresses local mouse/key events. This module only supplies motion deltas.
+//! Controller input routing handles local suppression. Windows Raw Input also
+//! delivers precise wheel deltas and mouse button transitions.
 use crate::engine::Shared;
 use std::sync::{Arc, mpsc::{self, SyncSender}};
 use std::time::Duration;

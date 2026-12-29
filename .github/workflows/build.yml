@@ -48,7 +48,7 @@ jobs:
 
       - name: Run Rust unit tests
         shell: bash
-        run: cargo test --target "${{ matrix.target }}"
+        run: cargo test --locked --target "${{ matrix.target }}"
 
       - name: Validate Mac installer syntax
         if: runner.os == 'macOS'
@@ -62,7 +62,7 @@ jobs:
 
       - name: Build optimized binary
         shell: bash
-        run: cargo build --release --target "${{ matrix.target }}"
+        run: cargo build --release --locked --target "${{ matrix.target }}"
 
       - name: Prepare Windows executable
         if: runner.os == 'Windows'
@@ -80,7 +80,11 @@ jobs:
           mkdir -p "$APP/Contents/MacOS"
           cp "target/${{ matrix.target }}/release/kvm" "$APP/Contents/MacOS/kvm"
           chmod 755 "$APP/Contents/MacOS/kvm"
-          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          [[ "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-beta\.([0-9]+)$ ]] || exit 1
+          short_version=${BASH_REMATCH[1]}
+          build_number=${BASH_REMATCH[2]}
+          cat > "$APP/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -90,8 +94,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>dev.heavenknows.kvm</string>
             <key>CFBundleExecutable</key><string>kvm</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.5.0</string>
-            <key>CFBundleVersion</key><string>34</string>
+            <key>CFBundleShortVersionString</key><string>$short_version</string>
+            <key>CFBundleVersion</key><string>$build_number</string>
             <key>LSMinimumSystemVersion</key><string>12.0</string>
             <key>LSUIElement</key><true/>
             <key>NSHighResolutionCapable</key><true/>

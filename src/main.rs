@@ -19,11 +19,13 @@ mod macos_tray;
 mod macos_update;
 #[cfg(target_os="windows")]
 mod windows_tray;
+#[cfg(any(target_os="windows",test))]
+mod windows_download;
 #[cfg(target_os="windows")]
 mod windows_update;
 
 use eframe::egui;
-use model::{Language, Layout, Settings, Side};
+use model::{Language, Settings, Side};
 use std::{
     net::{Ipv4Addr, TcpListener},
     sync::{Arc, atomic::Ordering, mpsc::{self,Receiver,TryRecvError}},
@@ -110,15 +112,6 @@ fn active_session_label(language:Language,receiver:bool)->&'static str{
     }
 }
 
-fn side_name(side: Side, lang: Language) -> &'static str {
-    match side {
-        Side::Left => tr(lang, "左侧", "Left"),
-        Side::Right => tr(lang, "右侧", "Right"),
-        Side::Top => tr(lang, "上方", "Top"),
-        Side::Bottom => tr(lang, "下方", "Bottom"),
-    }
-}
-
 /// User-edited keys preserve protocol compatibility with deployed peers.
 fn valid_pairing_secret(secret:&str)->bool{
     wire::valid_pairing_secret(secret)
@@ -155,6 +148,7 @@ fn generate_port(old: u16) -> u16 {
     old
 }
 
+#[cfg(not(target_os="macos"))]
 fn install_chinese_font(ctx: &egui::Context) {
     // Read fonts installed by the OS; no font binaries are shipped in the repository.
     #[cfg(target_os = "windows")]
@@ -163,27 +157,11 @@ fn install_chinese_font(ctx: &egui::Context) {
         r"C:\Windows\Fonts\simhei.ttf",
         r"C:\Windows\Fonts\simsun.ttc",
     ];
-    #[cfg(target_os = "macos")]
-    let candidates: &[&str] = &[
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/System/Library/Fonts/Supplemental/Songti.ttc",
-        "/Library/Fonts/Arial Unicode.ttf",
-    ];
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let candidates: &[&str] = &[];
     for path in candidates {
         if let Ok(data) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "system-cjk".into(),
-                egui::FontData::from_owned(data).into(),
-            );
-            fonts.families.entry(egui::FontFamily::Proportional)
-                .or_default().insert(0, "system-cjk".into());
-            fonts.families.entry(egui::FontFamily::Monospace)
-                .or_default().push("system-cjk".into());
-            ctx.set_fonts(fonts);
+            ctx.set_fonts(font_definitions_with_cjk(data));
             break;
         }
     }
@@ -306,6 +284,9 @@ fn drag_screen_position(
     )
 }
 
+#[cfg(target_os="macos")]
+type LoadedFont=(&'static str,Vec<u8>);
+
 struct KvmApp {
     settings: Settings,
     state: Arc<engine::Shared>,
@@ -366,7 +347,7 @@ struct KvmApp {
     frames:u32,
     page:UiPage,
     #[cfg(target_os="macos")]
-    font_rx:Option<Receiver<Option<(&'static str,Vec<u8>)>>>,
+    font_rx:Option<Receiver<Option<LoadedFont>>>,
     #[cfg(target_os="macos")]
     font_failed:bool,
     #[cfg(target_os="macos")]
@@ -422,7 +403,8 @@ impl KvmApp {
             }
             launch_mark("network-monitor-stop");
         });
-        let auto_start_waiting=settings.role_server && settings.auto_start_receiver;
+        let auto_start_waiting=settings.role_server && settings.auto_start_receiver
+            && valid_pairing_secret(&settings.secret);
         #[cfg(target_os="macos")]
         let font_rx={
             let (tx,rx)=mpsc::channel();
@@ -628,10 +610,15 @@ impl KvmApp {
         use model::{Display,group_origin,snap_to_edge};
         let local=self.state.local_displays();
         let remote=self.state.remote_displays.lock().unwrap().clone();
-        if local.is_empty()||remote.is_empty(){return;}
+        let Some((mut li,mut ri,mut layout))=model::resolve_layout(self.settings.layout,
+            &local,&remote,self.settings.local_display,self.settings.remote_display) else{return;};
+        if self.dragging_remote.is_some_and(|i|i>=remote.len()){
+            self.dragging_remote=None;
+            self.drag_preview=None;
+            self.drag_start_group=None;
+            self.drag_start_pointer=None;
+        }
         if self.frames==4{launch_mark("layout-displays-snapshotted");}
-        self.settings.local_display=self.settings.local_display.min(local.len()-1);
-        self.settings.remote_display=self.settings.remote_display.min(remote.len()-1);
         ui.heading(tr(lang,"显示器布局","Display arrangement"));
 
         // ONE stable egui interaction rectangle owns the entire gesture.
@@ -655,8 +642,7 @@ impl KvmApp {
                 local_origin+egui::vec2((d.x+gx) as f32*scale,(d.y+gy) as f32*scale),
                 egui::vec2((d.w as f32*scale).max(12.0),(d.h as f32*scale).max(9.0)))
         };
-        let (gx,gy)=group_origin(self.settings.layout,&local,&remote,
-            self.settings.local_display,self.settings.remote_display);
+        let (mut gx,mut gy)=group_origin(layout,&local,&remote,li,ri);
         // A pointer-down inside a blue monitor chooses WHICH remote screen
         // moves. From then on the stable canvas ID retains pointer capture
         // even when the blue rectangle moves away from the original click.
@@ -691,12 +677,14 @@ impl KvmApp {
                     (Some(press),Some(pointer))=>drag_screen_position(origin,press,pointer,scale),
                     _=>self.drag_preview.unwrap_or(origin),
                 };
-                let (li,layout)=snap_to_edge(&local,&remote,i,dropped.0,dropped.1);
+                (li,layout)=snap_to_edge(&local,&remote,i,dropped.0,dropped.1);
+                ri=i;
+                (gx,gy)=group_origin(layout,&local,&remote,li,ri);
                 // The chosen adjacent edges touch EXACTLY (no gap).
                 // Perpendicular offset stays free for different resolutions.
                 self.settings.local_display=li;
                 self.settings.remote_display=i;
-                self.settings.layout=layout.clamp(local[li].screen(),remote[i].screen());
+                self.settings.layout=layout;
                 *self.state.layout.lock().unwrap()=self.settings.layout;
                 self.state.set_layout_targets(li,i);
                 self.persist_settings();
@@ -708,12 +696,12 @@ impl KvmApp {
         }
         for (i,d) in local.iter().enumerate(){
             let r=to_rect(*d,0,0);
-            let selected=i==self.settings.local_display;
+            let selected=i==li;
             painter.rect_filled(r,4.0,if selected {
                 egui::Color32::from_rgb(108,128,158)
             }else{egui::Color32::from_rgb(76,91,113)});
             painter.rect_stroke(r,4.0,
-                egui::Stroke::new(if selected{2.0}else{1.0},
+                egui::Stroke::new(if selected{2.0_f32}else{1.0_f32},
                     egui::Color32::from_rgb(209,222,240)),egui::StrokeKind::Inside);
             painter.text(r.center(),egui::Align2::CENTER_CENTER,
                 format!("{} {}",tr(lang,"本机","Local"),i+1),
@@ -724,39 +712,40 @@ impl KvmApp {
                 self.drag_preview.unwrap_or((d.x+gx,d.y+gy))
             }else{(d.x+gx,d.y+gy)};
             let r=to_rect(*d,x-d.x,y-d.y);
-            let selected=i==self.settings.remote_display||
+            let selected=i==ri||
                 self.dragging_remote==Some(i);
             painter.rect_filled(r,4.0,if selected{
                 egui::Color32::from_rgb(33,128,225)
             }else{egui::Color32::from_rgb(36,100,178)});
             painter.rect_stroke(r,4.0,
-                egui::Stroke::new(if selected{2.0}else{1.0},
+                egui::Stroke::new(if selected{2.0_f32}else{1.0_f32},
                     egui::Color32::from_rgb(121,217,252)),egui::StrokeKind::Inside);
             painter.text(r.center(),egui::Align2::CENTER_CENTER,
                 format!("{} {}",tr(lang,"远端","Remote"),i+1),
                 egui::FontId::proportional(12.0),egui::Color32::WHITE);
         }
-        let ld=local[self.settings.local_display];
-        let rd=remote[self.settings.remote_display];
-        let bounds=if matches!(self.settings.layout.side,Side::Left|Side::Right){
+        let ld=local[li];
+        let rd=remote[ri];
+        let bounds=if matches!(layout.side,Side::Left|Side::Right){
             (-rd.h+24)..=(ld.h-24)
         }else{(-rd.w+24)..=(ld.w-24)};
-        let before_offset=self.settings.layout.offset;
+        let before_offset=layout.offset;
         ui.horizontal_wrapped(|ui|{
-            ui.add(egui::Slider::new(&mut self.settings.layout.offset,bounds.clone())
+            ui.add(egui::Slider::new(&mut layout.offset,bounds.clone())
                 .text(tr(lang,"边缘偏移","Edge offset")));
-            ui.add(egui::DragValue::new(&mut self.settings.layout.offset)
+            ui.add(egui::DragValue::new(&mut layout.offset)
                 .range(bounds.clone()).speed(1.0).suffix(" px"));
             if ui.button("−1 px").clicked(){
-                self.settings.layout.offset=self.settings.layout.offset.saturating_sub(1)
+                layout.offset=layout.offset.saturating_sub(1)
                     .clamp(*bounds.start(),*bounds.end());
             }
             if ui.button("+1 px").clicked(){
-                self.settings.layout.offset=self.settings.layout.offset.saturating_add(1)
+                layout.offset=layout.offset.saturating_add(1)
                     .clamp(*bounds.start(),*bounds.end());
             }
         });
-        if self.settings.layout.offset!=before_offset{
+        if layout.offset!=before_offset{
+            self.settings.layout=layout;
             *self.state.layout.lock().unwrap()=self.settings.layout;
             self.persist_settings();
         }
@@ -814,7 +803,7 @@ impl KvmApp {
                         tr(lang,"接收模式","Receiver mode"));
                     ui.radio_value(&mut self.settings.role_server,false,
                         tr(lang,"控制模式","Controller mode"));
-                    if old!=self.settings.role_server{self.persist_settings();}
+                    if old!=self.settings.role_server{self.auto_start_waiting=false;self.persist_settings();}
                 });
             });
             ui.add_space(8.0);
@@ -841,7 +830,7 @@ impl KvmApp {
             }else{
                 ui.horizontal_wrapped(|ui|{
                     ui.label(tr(lang,"接收端 IP:端口","Receiver IP:port"));
-                    if ui.text_edit_singleline(&mut self.settings.address).changed(){
+                    if ui.add_enabled(!started,egui::TextEdit::singleline(&mut self.settings.address)).changed(){
                         self.persist_settings();
                     }
                 });
@@ -865,6 +854,7 @@ impl KvmApp {
                     tr(lang,"启动接收端","Start receiver")
                 }else{tr(lang,"连接并开始共享","Connect & share")}
             )).clicked(){
+                self.auto_start_waiting=false;
                 self.persist_settings();
                 if self.settings.role_server {
                     engine::start_server(self.state.clone(),self.settings.clone());
@@ -1162,7 +1152,6 @@ impl KvmApp {
     fn ui_diagnostics(&mut self,ui:&mut egui::Ui,lang:Language){
         section_card(ui,tr(lang,"会话指标","Session metrics"),|ui|{
             let rtt=self.state.rtt_ms.load(Ordering::Relaxed);
-            let connected=self.state.ready.load(Ordering::SeqCst);
             let status=self.state.status.lock().unwrap().clone();
             ui.label(format!("{}: {}",tr(lang,"状态","Status"),status.text(lang)));
             #[cfg(target_os="windows")]
@@ -1187,6 +1176,16 @@ impl KvmApp {
                 self.state.wheel_packets.load(Ordering::Relaxed)));
             ui.label(format!("{}: {}",tr(lang,"侧键事件（Windows 捕获）","Side button events captured"),
                 self.state.side_button_packets.load(Ordering::Relaxed)));
+            ui.label(format!("{}: {} / {}",
+                tr(lang,"远程按键捕获 / 普通按键接收","Remote key presses captured / raw key presses received"),
+                self.state.keyboard_sent.load(Ordering::Relaxed),
+                self.state.keyboard_received.load(Ordering::Relaxed)));
+            ui.label(format!("{}: {}",tr(lang,"键盘注入失败次数","Keyboard injection failures"),
+                self.state.keyboard_failed.load(Ordering::Relaxed)));
+            #[cfg(target_os="macos")]
+            if self.settings.role_server && !native_keyboard::can_post(){
+                ui.colored_label(egui::Color32::LIGHT_RED,tr(lang,"macOS 未允许 kvm 发送键盘事件，请检查辅助功能权限。","macOS has not allowed keyboard events. Check Accessibility permissions."));
+            }
             ui.label(format!("{}: {}",tr(lang,"快捷键匹配次数（控制端）","Shortcut matches (controller)"),
                 self.state.shortcuts_matched.load(Ordering::Relaxed)));
             ui.label(format!("{}: {} / {}",
@@ -1203,12 +1202,9 @@ impl KvmApp {
                 self.state.mouse_up_received.load(Ordering::Relaxed)));
             ui.label(format!("{}: {}",tr(lang,"注入失败次数","Injection failures"),
                 self.state.mouse_injection_failures.load(Ordering::Relaxed)));
-            if !connected {
-    
-            }
             if ui.button(tr(lang,"复制完整诊断","Copy full diagnostics")).clicked(){
                 let diagnostic=format!(
-                    "kvm {}\nOS: {}\nRole: {}\nAddress: {}\nConfigured listening port: {}\nSession started: {}\nNetwork ready: {}\nMouse sensitivity: {:.1}x\nScroll speed: {:.1}x (4 px/notch at 1x)\nNetwork RTT: {:?} ms\nRTT peak: {} ms\nWheel packets: {}\nSide button events: {}\nShortcut matches (controller): {}\nShortcut injection attempts (receiver): {}\nShortcut injection errors (receiver): {}\nNative mouse packets: {}\nMouse captured down/up: {}/{}\nMouse received down/up: {}/{}\nMouse injection failures: {}\nStatus: {}",
+                    "kvm {}\nOS: {}\nRole: {}\nAddress: {}\nConfigured listening port: {}\nSession started: {}\nNetwork ready: {}\nMouse sensitivity: {:.1}x\nScroll speed: {:.1}x (4 px/notch at 1x)\nNetwork RTT: {:?} ms\nRTT peak: {} ms\nWheel packets: {}\nSide button events: {}\nKeyboard captured/received/failed: {}/{}/{}\nShortcut matches (controller): {}\nShortcut injection attempts (receiver): {}\nShortcut injection errors (receiver): {}\nNative mouse packets: {}\nMouse captured down/up: {}/{}\nMouse received down/up: {}/{}\nMouse injection failures: {}\nStatus: {}",
                     env!("CARGO_PKG_VERSION"),
                     std::env::consts::OS,
                     if self.settings.role_server{"receiver"}else{"controller"},
@@ -1222,6 +1218,9 @@ impl KvmApp {
                     self.state.rtt_peak_ms.load(Ordering::Relaxed),
                     self.state.wheel_packets.load(Ordering::Relaxed),
                     self.state.side_button_packets.load(Ordering::Relaxed),
+                    self.state.keyboard_sent.load(Ordering::Relaxed),
+                    self.state.keyboard_received.load(Ordering::Relaxed),
+                    self.state.keyboard_failed.load(Ordering::Relaxed),
                     self.state.shortcuts_matched.load(Ordering::Relaxed),
                     self.state.shortcuts_injected.load(Ordering::Relaxed),
                     self.state.shortcuts_failed.load(Ordering::Relaxed),
@@ -1281,12 +1280,10 @@ impl eframe::App for KvmApp {
             match rx.try_recv(){
                 Ok(desktop)=>{
                     launch_mark("display-result-received");
-                    let origin=(desktop.origin_x,desktop.origin_y);
                     let old=self.state.local_displays();
                     let count=desktop.displays.len();
                     launch_mark("display-topology-apply-start");
                     if self.state.update_local_desktop(desktop){
-                        native_cursor::set_global_origin(origin.0,origin.1);
                         self.display_loaded=true;
                         self.display_slow=false;
                         let changed=old!=self.state.local_displays();
@@ -1668,6 +1665,8 @@ fn main() -> eframe::Result<()> {
     eframe::run_native("kvm",options,
         Box::new(|cc| {
             launch_mark("app-creator-enter");
+            #[cfg(target_os="macos")]
+            engine::spaces::watch_desktop_changes();
             install_initial_fonts(&cc.egui_ctx);
             let app=KvmApp::new(model::load());
             launch_mark("app-creator-return");
@@ -1713,6 +1712,23 @@ mod ui_deadlock_tests {
         assert!(valid_pairing_secret("abcdef0123456789"));
         assert!(!valid_pairing_secret("abcde"));
         assert!(!valid_pairing_secret("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+    }
+    #[test]
+    fn placeholder_display_does_not_erase_saved_monitors_or_keep_a_stale_drag() {
+        let mut app=KvmApp::new(Settings{local_display:1,remote_display:2,..Settings::default()});
+        app.dragging_remote=Some(2);
+        app.drag_preview=Some((200,400));
+        let ctx=egui::Context::default();
+        let _=ctx.run(egui::RawInput::default(),|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|app.layout_ui(ui,Language::En));
+        });
+        assert_eq!((app.settings.local_display,app.settings.remote_display),(1,2));
+        assert!(app.dragging_remote.is_none() && app.drag_preview.is_none());
+    }
+    #[test]
+    fn invalid_saved_pairing_code_cannot_auto_start_receiver() {
+        let app=KvmApp::new(Settings{role_server:true,secret:"partial-".into(),..Settings::default()});
+        assert!(!app.auto_start_waiting);
     }
     #[test]
     fn controller_layout_first_full_frame_completes() {

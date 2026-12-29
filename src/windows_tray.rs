@@ -51,10 +51,10 @@ fn status_icon()->Result<Icon,String>{
     let mut rgba=vec![0u8;(w*h*4) as usize];
     for y in 0..h {
         for x in 0..w {
-            let rear=(x>=2&&x<=15&&(y==3||y==14))||
-                (y>=3&&y<=14&&(x==2||x==15));
-            let front=(x>=8&&x<=21&&(y==9||y==20))||
-                (y>=9&&y<=20&&(x==8||x==21));
+            let rear=((2..=15).contains(&x)&&(y==3||y==14))||
+                ((3..=14).contains(&y)&&(x==2||x==15));
+            let front=((8..=21).contains(&x)&&(y==9||y==20))||
+                ((9..=20).contains(&y)&&(x==8||x==21));
             let i=((y*w+x)*4) as usize;
             if front{rgba[i]=25;rgba[i+1]=141;rgba[i+2]=238;rgba[i+3]=255;}
             else if rear{rgba[i]=130;rgba[i+1]=168;rgba[i+2]=208;rgba[i+3]=255;}

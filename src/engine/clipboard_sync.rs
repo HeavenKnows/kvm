@@ -6,6 +6,8 @@ use super::*;
 enum Direction { Sending, Installing }
 use Direction::{Sending, Installing};
 
+const MAX_PENDING: usize = 4;
+
 enum Job {
     Send(u64),
     Install(u64, Vec<u8>),
@@ -72,12 +74,16 @@ impl ClipboardState {
         if self.epoch == epoch { self.owner = Owner::Local; }
     }
 
+    fn expire_requests(&mut self) {
+        self.requests.retain(|t| t.elapsed() < Duration::from_secs(15));
+    }
+
     fn incoming(&mut self, receiver: bool) -> Option<u64> {
         if !self.enabled { return None; }
         // Only a receiver accepts pushes. A controller needs an outstanding
         // request, and each request can authorize only one transfer.
         if !receiver {
-            self.requests.retain(|t| t.elapsed() < Duration::from_secs(15));
+            self.expire_requests();
             self.requests.pop_front()?;
         }
         Some(self.epoch)
@@ -118,11 +124,16 @@ impl Shared {
             PasteAction::SendLocalClipboard => {
                 if !state.enqueue(Job::Send(state.epoch)) {
                     drop(state);
-                    self.info(UiStatus::QueueOverflow);
+                    self.info(UiStatus::ClipboardBusy);
                 }
             }
             PasteAction::RequestRemoteClipboard => {
-                if state.requests.len() >= 4 { state.requests.pop_front(); }
+                state.expire_requests();
+                if state.requests.len() >= MAX_PENDING {
+                    drop(state);
+                    self.info(UiStatus::ClipboardBusy);
+                    return true;
+                }
                 state.requests.push_back(Instant::now());
                 drop(state);
                 self.send(Wire::ClipboardRequest);
@@ -139,7 +150,7 @@ pub(super) struct ClipboardLink {
 
 impl ClipboardLink {
     pub(super) fn start(shared: &Arc<Shared>, out: SyncSender<Wire>, keys: Option<Arc<Mutex<HashSet<Key>>>>) -> Self {
-        let (jobs, rx) = mpsc::sync_channel(4);
+        let (jobs, rx) = mpsc::sync_channel(MAX_PENDING);
         let session = {
             let mut state = shared.clipboard.lock().unwrap();
             state.disconnect();
@@ -168,10 +179,11 @@ impl ClipboardLink {
             }
             Wire::ClipboardRequest if self.receiver => {
                 let state = shared.clipboard.lock().unwrap();
-                if state.enabled && !shared.active.load(Ordering::SeqCst)
+                if clipboard_allowed(state.enabled, shared.ready.load(Ordering::SeqCst),
+                    shared.active.load(Ordering::SeqCst), false)
                     && !state.enqueue(Job::Send(state.epoch)) {
                     drop(state);
-                    shared.info(UiStatus::QueueOverflow);
+                    shared.info(UiStatus::ClipboardBusy);
                 }
             }
             Wire::ClipboardBegin { bytes } => {
@@ -191,7 +203,7 @@ impl ClipboardLink {
                     let state = shared.clipboard.lock().unwrap();
                     if state.epoch == epoch && !state.enqueue(Job::Install(epoch, data)) {
                         drop(state);
-                        shared.info(UiStatus::QueueOverflow);
+                        shared.info(UiStatus::ClipboardBusy);
                     }
                 }
             }
@@ -237,7 +249,7 @@ impl Worker {
             && state.observe(count, self.keys.is_some(), active) {
             drop(state);
             if self.out.try_send(Wire::ClipboardChanged).is_err() {
-                self.shared.info(UiStatus::QueueOverflow);
+                self.shared.info(UiStatus::ClipboardBusy);
             }
         }
     }
@@ -263,7 +275,7 @@ impl Worker {
                 Err(mpsc::TrySendError::Disconnected(_)) => return false,
             }
         }
-        self.shared.info(UiStatus::QueueOverflow);
+        self.shared.info(UiStatus::ClipboardBusy);
         false
     }
 
@@ -368,7 +380,7 @@ mod tests {
         fn new(receiver: bool) -> Self {
             let shared = Shared::new(&Settings::default());
             let (out, wire) = mpsc::sync_channel(32);
-            let (tx, jobs) = mpsc::sync_channel(4);
+            let (tx, jobs) = mpsc::sync_channel(MAX_PENDING);
             shared.clipboard.lock().unwrap().jobs = Some(tx);
             *shared.out.lock().unwrap() = Some(out.clone());
             shared.ready.store(true, Ordering::SeqCst);
@@ -398,6 +410,58 @@ mod tests {
             target.worker.observe(Some(30));
             assert!(target.wire.try_recv().is_err(), "echoed our own write");
         }
+    }
+
+    #[test]
+    fn windows_win_v_to_mac_swallows_both_edges_and_keeps_typing() {
+        use EventType::{KeyPress,KeyRelease};
+        for vk in [0x5b,0x5c,0xa2,0xa3] {
+            let controller=Peer::new(false);
+            let mut receiver=Peer::new(true);
+            let mut input=ControllerInput::default();
+            let win=windows_input::key(vk,0,true);
+            let v=windows_input::key(0x56,0,false);
+            let a=windows_input::key(0x41,0,false);
+            assert_eq!(v,Key::KeyV);
+            assert_eq!(a,Key::KeyA);
+            let route=|input:&mut ControllerInput,et| input.route(&controller.shared,Platform::Windows,et);
+            // Windows owns local Win+V (clipboard history).
+            for event in [KeyPress(win),KeyPress(v),KeyRelease(v),KeyRelease(win)] {
+                assert!(!route(&mut input,event));
+            }
+            assert!(controller.jobs.try_recv().is_err());
+            controller.shared.set_active(true);
+            receiver.shared.set_active(true);
+            assert!(route(&mut input,KeyPress(win)));
+            assert!(matches!(controller.wire.try_recv(),Ok(Wire::Input(KeyPress(k))) if k==win));
+            assert!(route(&mut input,KeyPress(v)));
+            assert!(route(&mut input,KeyRelease(v)));
+            assert!(controller.wire.try_recv().is_err());
+            controller.send_text(&mut receiver,"Windows → Mac");
+            assert!(route(&mut input,KeyRelease(win)));
+            assert!(matches!(controller.wire.try_recv(),Ok(Wire::Input(KeyRelease(k))) if k==win));
+            assert!(input.held.is_empty() && input.suppressed.is_empty());
+            for event in [KeyPress(a),KeyRelease(a)] {
+                assert!(route(&mut input,event));
+                let packet=controller.wire.try_recv().unwrap();
+                let encoded=rmp_serde::to_vec(&packet).unwrap();
+                assert!(matches!(rmp_serde::from_slice::<Wire>(&encoded), Ok(Wire::Input(received)) if received==event));
+            }
+        }
+    }
+
+    #[test]
+    fn locally_pressed_modifier_gets_local_release_after_crossing() {
+        let controller=Peer::new(false);
+        let mut input=ControllerInput::default();
+        let ctrl=windows_input::key(0x11,0,true);
+        assert_eq!(ctrl,Key::ControlRight);
+        assert!(!input.route(&controller.shared,Platform::Windows,EventType::KeyPress(ctrl)));
+        controller.shared.set_active(true);
+        assert!(!input.route(&controller.shared,Platform::Windows,EventType::KeyRelease(ctrl)));
+        assert!(input.held.is_empty());
+        controller.shared.is_receiver.store(true,Ordering::SeqCst);
+        assert!(!input.route(&controller.shared,Platform::Windows,EventType::KeyPress(Key::KeyA)));
     }
 
     #[test]
@@ -444,6 +508,32 @@ mod tests {
         peer.receive(Wire::ClipboardBegin { bytes: 1 });
         peer.receive(Wire::ClipboardChunk(vec![8]));
         peer.receive(Wire::ClipboardEnd);
+        assert!(peer.jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn paste_requests_are_bounded_and_expired_slots_can_be_reused() {
+        let peer = Peer::new(false);
+        peer.shared.clipboard_copy(true);
+        for _ in 0..5 { assert!(peer.shared.clipboard_paste(false)); }
+        assert_eq!(peer.wire.try_iter().count(), 4);
+        {
+            let mut state = peer.shared.clipboard.lock().unwrap();
+            state.requests[0] = Instant::now() - Duration::from_secs(20);
+        }
+        assert!(peer.shared.clipboard_paste(false));
+        assert!(matches!(peer.wire.try_recv(), Ok(Wire::ClipboardRequest)));
+        assert_eq!(peer.shared.clipboard.lock().unwrap().requests.len(), 4);
+    }
+
+    #[test]
+    fn receiver_ignores_requests_while_remote_control_is_active_or_disconnected() {
+        let mut peer = Peer::new(true);
+        peer.shared.set_active(true);
+        peer.receive(Wire::ClipboardRequest);
+        peer.shared.set_active(false);
+        peer.shared.ready.store(false, Ordering::SeqCst);
+        peer.receive(Wire::ClipboardRequest);
         assert!(peer.jobs.try_recv().is_err());
     }
 

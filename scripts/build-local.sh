@@ -1,11 +1,17 @@
 #!/bin/bash
 # Build and verify both release packages locally on an Apple Silicon Mac.
-# No signing identity, GitHub credentials or publishing step required.
+# Personal builds reuse the updater identity. Public builds use ad-hoc signing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if ! command -v cargo >/dev/null && [[ -f "$HOME/.cargo/env" ]]; then
     source "$HOME/.cargo/env"
 fi
+
+case "${1:-}" in
+    "") public=0 ;;
+    --public) public=1 ;;
+    *) echo "Usage: $0 [--public]" >&2; exit 2 ;;
+esac
 
 mac=aarch64-apple-darwin
 win=x86_64-pc-windows-msvc
@@ -23,12 +29,15 @@ command -v cargo-xwin >/dev/null || { echo "Run cargo install cargo-xwin --locke
 
 bash -n scripts/macos-local-sign-install.sh
 bash scripts/test-macos-keychain.sh
-export RUSTFLAGS="--remap-path-prefix=$HOME=/home/build"
+if [[ "$public" == 0 ]]; then
+    bash scripts/macos-local-sign-install.sh --check
+fi
+export RUSTFLAGS="--remap-path-prefix=$HOME=/home/build --remap-path-prefix=$PWD=/src/kvm"
 cargo test --release --locked --target "$mac"
 cargo build --release --locked --target "$mac"
 
 # Keep the Windows runtime in the EXE and omit local debug paths.
-export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$PWD=/src/kvm -C target-feature=+crt-static -C link-arg=/DEBUG:NONE"
+export RUSTFLAGS="$RUSTFLAGS -C target-feature=+crt-static -C link-arg=/DEBUG:NONE"
 win_args=(--release --locked --xwin-arch x86_64 --target "$win")
 cargo xwin build "${win_args[@]}"
 cargo xwin test --no-run "${win_args[@]}"
@@ -60,7 +69,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app/Contents/Info.plist"
 lipo "$app/Contents/MacOS/kvm" -verify_arch arm64
-codesign --force --sign - --timestamp=none "$app"
+if [[ "$public" == 1 ]]; then
+    codesign --force --sign - --timestamp=none "$app"
+else
+    bash scripts/macos-local-sign-install.sh --sign-only "$app"
+fi
 codesign --verify --strict "$app"
 ln -s /Applications "$work/image/Applications"
 dmg=kvm-macos-arm64.dmg
@@ -76,7 +89,10 @@ if grep -Ei 'Name: (vcruntime|msvcp|ucrtbase)' "$work/pe.txt"; then
     exit 1
 fi
 (cd "$work" && shasum -a 256 "$dmg" kvm.exe > SHA256SUMS)
-out="$PWD/dist/v$version"
+# Keep test builds separate from previously verified release artifacts.
+base="$PWD/dist"
+if [[ "$public" == 1 ]]; then base="$base/published"; fi
+out="${KVM_DIST_DIR:-$base/v$version}"
 mkdir -p "$out"
 ditto "$app" "$out/kvm.app"
 codesign --verify --strict "$out/kvm.app"
